@@ -1,0 +1,20 @@
+{
+    "current_affairs_fan": {
+        "miss_limit": 6,
+        "reads_full": [
+            "current_affairs"
+        ]
+    },
+    "entertainment_fan": {
+        "miss_limit": 4,
+        "reads_full": [
+            "entertainment"
+        ]
+    },
+    "sports_fan": {
+        "miss_limit": 3,
+        "reads_full": [
+            "sports"
+        ]
+    }
+}
