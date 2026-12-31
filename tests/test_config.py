@@ -7,7 +7,6 @@ import pathlib
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-TOPICS = {"sports", "entertainment", "current_affairs"}
 
 
 def load(name):
@@ -15,35 +14,55 @@ def load(name):
 
 
 class TestPersonas(unittest.TestCase):
-    def test_personas_and_miss_limits(self):
-        personas = load("personas.json")
+    def test_personas_exact(self):
         self.assertEqual(
-            {name: p["miss_limit"] for name, p in personas.items()},
-            {"sports_fan": 3, "entertainment_fan": 4, "current_affairs_fan": 6},
+            load("personas.json"),
+            {
+                "sports_fan": {"reads_full": ["sports"], "miss_limit": 3},
+                "entertainment_fan": {
+                    "reads_full": ["entertainment"],
+                    "miss_limit": 4,
+                },
+                "current_affairs_fan": {
+                    "reads_full": ["current_affairs"],
+                    "miss_limit": 6,
+                },
+            },
         )
-        for persona in personas.values():
-            self.assertTrue(set(persona["reads_full"]) <= TOPICS)
-            self.assertEqual(len(persona["reads_full"]), 1)
 
 
 class TestInitialPolicy(unittest.TestCase):
-    def test_topic_mix_totals_eight_within_bounds(self):
-        policy = load("policy_initial.json")
-        self.assertEqual(set(policy["topic_mix"]), TOPICS)
-        self.assertEqual(sum(policy["topic_mix"].values()), 8)
-        for count in policy["topic_mix"].values():
-            self.assertTrue(2 <= count <= 4)
+    def test_initial_policy_exact(self):
+        # Fixed before any results: improvement is measured from this baseline.
+        self.assertEqual(
+            load("policy_initial.json"),
+            {
+                "version": 1,
+                "topic_mix": {
+                    "sports": 3,
+                    "entertainment": 3,
+                    "current_affairs": 2,
+                },
+                "headline_answers": {
+                    "sports": 1,
+                    "entertainment": 1,
+                    "current_affairs": 1,
+                },
+                "clue_style": {
+                    "sports": "medium",
+                    "entertainment": "medium",
+                    "current_affairs": "medium",
+                },
+                "lessons": [],
+            },
+        )
 
-    def test_headline_answers_within_topic_count(self):
-        policy = load("policy_initial.json")
-        for topic, count in policy["headline_answers"].items():
-            self.assertTrue(0 <= count <= policy["topic_mix"][topic])
 
-    def test_clue_styles_valid(self):
-        policy = load("policy_initial.json")
-        self.assertEqual(set(policy["clue_style"]), TOPICS)
-        for style in policy["clue_style"].values():
-            self.assertIn(style, {"easy", "medium", "hard"})
+class TestGitignore(unittest.TestCase):
+    def test_secrets_and_article_bodies_stay_out(self):
+        lines = (ROOT / ".gitignore").read_text().splitlines()
+        for required in (".env*", "!.env.example", "data/news/", ".cache/"):
+            self.assertIn(required, lines)
 
 
 if __name__ == "__main__":

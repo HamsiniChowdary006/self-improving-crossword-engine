@@ -28,8 +28,8 @@ day's news, using only how the player played. No manual edits between rounds.
 - Learning changes `policy.json` (topic mix, headline-findable answers per
   topic, clue style), never code or the player's prompt. The player never
   changes and never sees the answers.
-- All model calls go through `src/llm.py` (caching, retries, rate-limit
-  pacing), so the model is swappable in one place.
+- Planned: all model calls go through `src/llm.py` (caching, retries,
+  rate-limit pacing), so the model is swappable in one place.
 
 ## Setup
 
@@ -53,5 +53,5 @@ This prototype fetches articles with a Guardian developer key. Article bodies
 are cached locally only (gitignored, with expiry) and are never committed to
 this repo; outputs contain clues, answers and source links. A production
 version would need a commercial Guardian key or a licensed news feed.
-`src/news.py` is isolated behind a small interface so the source can be
-swapped without touching the creator, player or improver.
+`src/news.py` (planned) is isolated behind a small interface so the source
+can be swapped without touching the creator, player or improver.
