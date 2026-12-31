@@ -27,6 +27,14 @@ class LLMError(RuntimeError):
     pass
 
 
+def redact(text, secret):
+    """Error-body text safe to log: secret removed first, then truncated
+    (truncating first can slice through the secret and leak its start)."""
+    if secret:
+        text = text.replace(secret, "***")
+    return text[:200]
+
+
 def load_env(path=".env"):
     """Load KEY=VALUE lines into os.environ without overriding real env vars."""
     env_file = pathlib.Path(path)
@@ -215,9 +223,7 @@ class LLMClient:
         raise last_error or LLMError("model call failed")
 
     def _redact(self, text):
-        if self.api_key:
-            text = text.replace(self.api_key, "***")
-        return text[:200]
+        return redact(text, self.api_key)
 
     @staticmethod
     def _retry_delay(headers, attempt):
