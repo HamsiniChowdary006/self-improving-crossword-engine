@@ -24,6 +24,15 @@ TOPICS = ("sports", "entertainment", "current_affairs")
 FULL_ARTICLES = 12
 FULL_EXCERPT_CHARS = 1000
 TEMPERATURE = 0.5  # frozen; gives evaluation replays real variance
+MAX_FORMAT_RETRIES = 2  # per persona; quota math assumes bounded retries
+
+# Personas never change: exact config pinned, anything else is rejected.
+EXPECTED_PERSONAS = {
+    "sports_fan": {"miss_limit": 3, "reads_full": ["sports"]},
+    "entertainment_fan": {"miss_limit": 4, "reads_full": ["entertainment"]},
+    "current_affairs_fan": {"miss_limit": 6,
+                            "reads_full": ["current_affairs"]},
+}
 
 PERSONA_BLURB = {
     "sports_fan": "a sports fan who reads full sports articles and only "
@@ -43,6 +52,15 @@ def play_puzzle(llm, puzzle, articles_by_topic, personas, use_cache=True):
     use_cache=False forces fresh model calls — evaluation replays must
     be real measurements, not the first play served from cache.
     """
+    if len(puzzle["words"]) != 8 or \
+            len({w["id"] for w in puzzle["words"]}) != 8:
+        raise ValueError("puzzle must have exactly 8 unique word ids")
+    for topic in TOPICS:
+        for article in articles_by_topic.get(topic, []):
+            if not all(isinstance(article.get(field), str)
+                       for field in ("title", "body")):
+                raise ValueError(
+                    f"article {article.get('id')} missing title/body")
     for name, config in personas.items():
         _validate_persona(name, config)
     return [
@@ -59,13 +77,16 @@ def _play_persona(llm, puzzle, articles_by_topic, name, config, use_cache):
     solved = set()
     attempts = []
     miss_streak = 0
+    format_retries = 0
     while remaining and miss_streak < config["miss_limit"]:
-        prompt = _turn_prompt(name, reading, puzzle, words, remaining, solved)
+        prompt = _turn_prompt(name, reading, words, remaining, solved)
         reply = llm.generate_json(
             prompt, temperature=TEMPERATURE, use_cache=use_cache)
-        if not _is_valid_reply(reply, remaining):
-            # One format retry, so a reply slip does not burn a word the
-            # model never picked; only a second failure counts as a miss.
+        if not _is_valid_reply(reply, remaining) and \
+                format_retries < MAX_FORMAT_RETRIES:
+            # A format retry, so a reply slip does not burn a word the
+            # model never picked; capped per persona for quota honesty.
+            format_retries += 1
             reply = llm.generate_json(
                 prompt + "\nYour last reply was not valid JSON with a "
                 "remaining word_id. Reply only as "
@@ -94,15 +115,15 @@ def _is_valid_reply(reply, remaining):
 
 
 def _validate_persona(name, config):
-    if name not in PERSONA_BLURB:
+    if name not in EXPECTED_PERSONAS:
         raise ValueError(f"unknown persona: {name!r}")
-    reads_full = config.get("reads_full")
-    if not reads_full or not set(reads_full) <= set(TOPICS):
-        raise ValueError(f"{name}: bad reads_full {reads_full!r}")
-    miss_limit = config.get("miss_limit")
-    if not isinstance(miss_limit, int) or isinstance(miss_limit, bool) \
-            or miss_limit < 1:
-        raise ValueError(f"{name}: bad miss_limit {miss_limit!r}")
+    if not isinstance(config, dict) or \
+            config.get("miss_limit") != EXPECTED_PERSONAS[name]["miss_limit"] \
+            or list(config.get("reads_full") or []) != \
+            EXPECTED_PERSONAS[name]["reads_full"]:
+        raise ValueError(
+            f"{name}: persona config {config!r} differs from the frozen "
+            f"{EXPECTED_PERSONAS[name]!r}")
 
 
 def _parse_reply(reply, remaining):
@@ -135,7 +156,7 @@ def _reading_material(config, articles_by_topic):
     return "\n".join(lines)
 
 
-def _turn_prompt(name, reading, puzzle, words, remaining, solved):
+def _turn_prompt(name, reading, words, remaining, solved):
     revealed = _revealed_letters(words, solved)
     lines = [
         f"You are {PERSONA_BLURB[name]}. You are playing a crossword "

@@ -155,5 +155,13 @@ class TestPlayPuzzle(unittest.TestCase):
                                         "reads_full": ["sport"]}})
 
 
+    def test_persona_redefinition_rejected(self):
+        puzzle = make_puzzle()
+        with self.assertRaises(ValueError):
+            play_puzzle(FakeLLM(puzzle), puzzle, ARTICLES,
+                        {"sports_fan": {"miss_limit": 99,
+                                        "reads_full": ["entertainment"]}})
+
+
 if __name__ == "__main__":
     unittest.main()
