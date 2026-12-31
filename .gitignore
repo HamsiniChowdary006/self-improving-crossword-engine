@@ -1,0 +1,9 @@
+.env*
+!.env.example
+__pycache__/
+*.pyc
+.venv/
+
+# Local caches: article bodies and model responses never enter the repo.
+data/news/
+.cache/

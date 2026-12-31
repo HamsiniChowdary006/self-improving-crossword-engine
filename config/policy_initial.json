@@ -1,0 +1,19 @@
+{
+    "clue_style": {
+        "current_affairs": "medium",
+        "entertainment": "medium",
+        "sports": "medium"
+    },
+    "headline_answers": {
+        "current_affairs": 1,
+        "entertainment": 1,
+        "sports": 1
+    },
+    "lessons": [],
+    "topic_mix": {
+        "current_affairs": 2,
+        "entertainment": 3,
+        "sports": 3
+    },
+    "version": 1
+}
