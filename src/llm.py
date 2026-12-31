@@ -32,7 +32,8 @@ def load_env(path=".env"):
     env_file = pathlib.Path(path)
     if not env_file.exists():
         return
-    for line in env_file.read_text().splitlines():
+    values = {}
+    for line in env_file.read_text(encoding="utf-8-sig").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -40,7 +41,13 @@ def load_env(path=".env"):
         key = key.strip()
         if key.startswith("export "):
             key = key[len("export "):].strip()
-        value = value.split(" #", 1)[0].strip().strip("\"'")
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        else:
+            value = value.split(" #", 1)[0].strip()
+        values[key] = value  # later lines win, like other .env tools
+    for key, value in values.items():
         if not os.environ.get(key):
             os.environ[key] = value
 
@@ -54,7 +61,7 @@ def _urllib_transport(url, headers, body, timeout):
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.status, dict(response.headers), response.read().decode()
+            return response.status, dict(response.headers), response.read().decode(errors="replace")
     except urllib.error.HTTPError as error:
         return error.code, dict(error.headers), error.read().decode(errors="replace")
 
@@ -99,10 +106,14 @@ class LLMClient:
         if use_cache and cache_file.exists():
             try:
                 text = json.loads(cache_file.read_text())["response"]
+                if not isinstance(text, str) or not text.strip():
+                    raise ValueError("cached response is not usable text")
+                if json_mode:
+                    self._parse_json(text)
                 self.cache_hits += 1
                 return text
-            except (json.JSONDecodeError, KeyError, OSError):
-                pass  # corrupt cache file: treat as a miss, refetch live
+            except (ValueError, KeyError, OSError, LLMError):
+                pass  # unusable cache file: treat as a miss, refetch live
         if not self.api_key:
             raise LLMError("GEMINI_API_KEY is not set (see .env.example)")
         text = self._call_with_retries(prompt, temperature, max_output_tokens,
@@ -133,8 +144,13 @@ class LLMClient:
             if cleaned.lower().startswith("json"):
                 cleaned = cleaned[4:]
         try:
-            return json.loads(cleaned)
-        except json.JSONDecodeError as error:
+            return json.loads(
+                cleaned,
+                parse_constant=lambda name: (_ for _ in ()).throw(
+                    ValueError(f"invalid JSON constant {name}")
+                ),
+            )
+        except ValueError as error:
             raise LLMError(f"model did not return valid JSON: {error}") from error
 
     # -- internals ------------------------------------------------------
@@ -199,8 +215,9 @@ class LLMClient:
         raise last_error or LLMError("model call failed")
 
     def _redact(self, text):
-        text = text[:200]
-        return text.replace(self.api_key, "***") if self.api_key else text
+        if self.api_key:
+            text = text.replace(self.api_key, "***")
+        return text[:200]
 
     @staticmethod
     def _retry_delay(headers, attempt):
@@ -217,9 +234,24 @@ class LLMClient:
     def _extract_text(self, resp_text):
         try:
             data = json.loads(resp_text)
-            parts = data["candidates"][0]["content"]["parts"]
-            return "".join(part.get("text", "") for part in parts)
-        except (json.JSONDecodeError, KeyError, IndexError, TypeError) as error:
+            candidate = data["candidates"][0]
+            finish = candidate.get("finishReason")
+            if finish and finish != "STOP":
+                raise LLMError(
+                    f"model stopped early ({finish}); reply is incomplete"
+                )
+            parts = candidate["content"]["parts"]
+            if not isinstance(parts, list):
+                raise TypeError("parts is not a list")
+            return "".join(
+                part.get("text", "")
+                for part in parts
+                if isinstance(part, dict) and not part.get("thought")
+            )
+        except LLMError:
+            raise
+        except (ValueError, KeyError, IndexError, TypeError,
+                AttributeError) as error:
             raise LLMError(
                 "unexpected model response shape: "
                 f"{self._redact(resp_text)}"

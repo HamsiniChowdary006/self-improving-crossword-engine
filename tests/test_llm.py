@@ -8,10 +8,12 @@ import pathlib
 import sys
 import tempfile
 import unittest
+import unittest.mock
+import urllib.error
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
-from src.llm import LLMClient, LLMError, load_env
+from src.llm import LLMClient, LLMError, _urllib_transport, load_env
 
 
 def ok_response(text):
@@ -227,6 +229,105 @@ class TestLLMClient(unittest.TestCase):
             )
 
 
+    def test_unusable_cached_values_are_misses(self):
+        for bad in ('{"response": ""}', '{"response": 123}',
+                    '{"response": null}'):
+            with tempfile.TemporaryDirectory() as tmp:
+                transport = FakeTransport([ok_response("fresh")])
+                client = self.make_client(transport, tmp)
+                cache_file = client._cache_file("hi", 0.2, 2048, False)
+                cache_file.parent.mkdir(parents=True)
+                cache_file.write_text(bad)
+                self.assertEqual(client.generate("hi"), "fresh")
+
+    def test_invalid_utf8_cache_file_is_a_miss(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            transport = FakeTransport([ok_response("fresh")])
+            client = self.make_client(transport, tmp)
+            cache_file = client._cache_file("hi", 0.2, 2048, False)
+            cache_file.parent.mkdir(parents=True)
+            cache_file.write_bytes(b"\xff\xfe{}")
+            self.assertEqual(client.generate("hi"), "fresh")
+
+    def test_cut_off_reply_raises_and_is_not_cached(self):
+        body = {"candidates": [{
+            "finishReason": "MAX_TOKENS",
+            "content": {"parts": [{"text": "partial ans"}]},
+        }]}
+        with tempfile.TemporaryDirectory() as tmp:
+            transport = FakeTransport(
+                [(200, {}, json.dumps(body)), ok_response("complete")]
+            )
+            client = self.make_client(transport, tmp)
+            with self.assertRaises(LLMError):
+                client.generate("hi")
+            self.assertEqual(client.generate("hi"), "complete")
+
+    def test_thought_parts_are_skipped(self):
+        body = {"candidates": [{"finishReason": "STOP", "content": {
+            "parts": [{"text": "thinking...", "thought": True},
+                      {"text": "answer"}]}}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            transport = FakeTransport([(200, {}, json.dumps(body))])
+            client = self.make_client(transport, tmp)
+            self.assertEqual(client.generate("hi"), "answer")
+
+    def test_malformed_parts_shape_raises_llm_error(self):
+        for parts in ({"text": "x"}, ["plain string"]):
+            body = {"candidates": [{"content": {"parts": parts}}]}
+            with tempfile.TemporaryDirectory() as tmp:
+                transport = FakeTransport([(200, {}, json.dumps(body))])
+                client = self.make_client(transport, tmp)
+                with self.assertRaises(LLMError):
+                    client.generate("hi")
+
+    def test_redaction_when_key_straddles_truncation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            body = "x" * 190 + "test-key" + "y" * 50
+            transport = FakeTransport([(400, {}, body)])
+            client = self.make_client(transport, tmp)
+            with self.assertRaises(LLMError) as caught:
+                client.generate("hi")
+            self.assertNotIn("test-", str(caught.exception))
+
+    def test_generate_json_rejects_nan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            transport = FakeTransport([ok_response('{"a": NaN}')])
+            client = self.make_client(transport, tmp)
+            with self.assertRaises(LLMError):
+                client.generate_json("hi")
+
+
+class TestTransport(unittest.TestCase):
+    def test_success_with_invalid_utf8_byte(self):
+        class FakeResponse:
+            status = 200
+            headers = {}
+            def read(self):
+                return b'{"ok": "\xff"}'
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+        with unittest.mock.patch(
+            "src.llm.urllib.request.urlopen", return_value=FakeResponse()
+        ):
+            status, _, text = _urllib_transport("https://x", {}, {}, 5)
+        self.assertEqual(status, 200)
+        self.assertIn("ok", text)
+
+    def test_http_error_returns_status_and_body(self):
+        import io
+        error = urllib.error.HTTPError(
+            "https://x", 429, "slow", {}, io.BytesIO(b"rate limited")
+        )
+        with unittest.mock.patch(
+            "src.llm.urllib.request.urlopen", side_effect=error
+        ):
+            status, _, text = _urllib_transport("https://x", {}, {}, 5)
+        self.assertEqual((status, text), (429, "rate limited"))
+
+
 class TestLoadEnv(unittest.TestCase):
     def test_loads_without_overriding(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -260,6 +361,26 @@ class TestLoadEnv(unittest.TestCase):
                 self.assertEqual(os.environ["EMPTY_KEY"], "from_file")
             finally:
                 for key in ("EXPORTED_KEY", "COMMENTED_KEY", "EMPTY_KEY"):
+                    os.environ.pop(key, None)
+
+
+    def test_bom_quoted_hash_and_duplicate_last_wins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = pathlib.Path(tmp) / ".env"
+            env_file.write_bytes(
+                b"\xef\xbb\xbfBOM_KEY=abc\n"
+                b'QUOTED_KEY="a # b"\n'
+                b"DUP_KEY=first\nDUP_KEY=second\n"
+            )
+            for key in ("BOM_KEY", "QUOTED_KEY", "DUP_KEY"):
+                os.environ.pop(key, None)
+            try:
+                load_env(env_file)
+                self.assertEqual(os.environ["BOM_KEY"], "abc")
+                self.assertEqual(os.environ["QUOTED_KEY"], "a # b")
+                self.assertEqual(os.environ["DUP_KEY"], "second")
+            finally:
+                for key in ("BOM_KEY", "QUOTED_KEY", "DUP_KEY"):
                     os.environ.pop(key, None)
 
 
