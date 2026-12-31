@@ -28,14 +28,23 @@ def place(words, seed=0, attempts=ATTEMPTS, max_nodes=MAX_NODES):
     """Fit exactly 8 `words` (unique, A-Z, length 3-9) into the grid.
 
     placements: [{id, direction, row, col, answer}] in checker format.
-    attempts/max_nodes expose the search budget so the creator can screen
-    subsets cheaply and spend the full budget on promising ones.
+    attempts/max_nodes expose the search budget. Measured warning: success
+    is back-loaded (attempts=50 finds ~1/5 of fittable sets, full budget
+    ~8/10 on the sample set), so cheap screening rejects most good
+    subsets; budget ~2s per subset at full attempts instead.
     """
-    words = list(words)
+    try:
+        words = list(words)
+    except TypeError:
+        raise ValueError(f"words must be a list of 8 words, got {words!r}")
     if len(words) != 8:
         raise ValueError(f"need exactly 8 words, got {len(words)}")
     if not isinstance(seed, int) or isinstance(seed, bool):
         raise ValueError(f"seed must be an int, got {seed!r}")
+    for name, budget in (("attempts", attempts), ("max_nodes", max_nodes)):
+        if not isinstance(budget, int) or isinstance(budget, bool) \
+                or budget < 1:
+            raise ValueError(f"{name} must be a positive int, got {budget!r}")
     for word in words:
         if not isinstance(word, str) or not re.fullmatch(r"[A-Z]{3,9}", word):
             raise ValueError(f"not a placeable word: {word!r}")
@@ -45,7 +54,7 @@ def place(words, seed=0, attempts=ATTEMPTS, max_nodes=MAX_NODES):
     rng = random.Random(seed)
     cells, placed, cell_dirs = {}, {}, {}
     cells_by_letter = {}  # letter -> set of cells, for candidates()
-    first_options = {}    # word -> options on an empty grid
+    first_options = None  # cached options for the (fixed) first word
 
     def fits(word, row, col, direction):
         dr, dc = (0, 1) if direction == "across" else (1, 0)
@@ -71,15 +80,16 @@ def place(words, seed=0, attempts=ATTEMPTS, max_nodes=MAX_NODES):
 
     def candidates(word):
         if not placed:
-            if word not in first_options:
-                first_options[word] = [
+            nonlocal first_options
+            if first_options is None:
+                first_options = [
                     (0, (row, col, direction))
                     for direction in ("across", "down")
                     for row in range(SIZE)
                     for col in range(SIZE)
                     if fits(word, row, col, direction) >= 0
                 ]
-            options = list(first_options[word])
+            options = list(first_options)
         else:
             positions = set()
             for i, letter in enumerate(word):

@@ -55,8 +55,9 @@ class TestPlace(unittest.TestCase):
             )
 
     def test_same_seed_same_layout(self):
-        self.assertEqual(place(SAMPLE_WORDS, seed=7),
-                         place(SAMPLE_WORDS, seed=7))
+        first = place(SAMPLE_WORDS, seed=8)
+        self.assertIsNotNone(first)
+        self.assertEqual(first, place(SAMPLE_WORDS, seed=8))
 
     def test_words_with_no_shared_letters_cannot_fit(self):
         words = ["ABC", "DEF", "GHI", "JKL", "MNO", "PQR", "STU", "VWX"]
@@ -73,6 +74,13 @@ class TestPlace(unittest.TestCase):
             place(good)  # exactly 8 words, always
         with self.assertRaises(ValueError):
             place(SAMPLE_WORDS, seed=None)
+        with self.assertRaises(ValueError):
+            place(None)
+        for budget in (0, -5, True, 1.5, None):
+            with self.assertRaises(ValueError):
+                place(SAMPLE_WORDS, attempts=budget)
+            with self.assertRaises(ValueError):
+                place(SAMPLE_WORDS, max_nodes=budget)
 
     def test_shared_letters_but_impossible_returns_none(self):
         # Exercises search exhaustion, not the no-shared-letters shortcut.
