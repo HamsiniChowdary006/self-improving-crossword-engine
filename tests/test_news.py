@@ -117,7 +117,7 @@ class TestFetchDay(unittest.TestCase):
         self.assertEqual(transport.urls, [])
 
     def test_cache_hit_then_expiry_refetches(self):
-        now = [1_000_000.0]
+        now = [1798675200.0]  # 2026-12-31 UTC
         transport = FakeTransport(all_sections({
             "sport": [item("sport/1")], "film": [item("film/1")],
             "politics": [item("politics/1")]}))
@@ -181,8 +181,8 @@ class TestFetchDay(unittest.TestCase):
         bad_caches = [
             {"fetched_at": "soon", "topics": {}},
             {"fetched_at": 9_999_999_999, "topics": {}},  # future
-            {"fetched_at": 1_000_000.0, "topics": []},
-            {"fetched_at": 1_000_000.0, "topics": {
+            {"fetched_at": 1798675200.0, "topics": []},
+            {"fetched_at": 1798675200.0, "topics": {
                 "sports": [{"published_date": "2020-01-01"}],
                 "entertainment": [{"published_date": DATE}],
                 "current_affairs": [{"published_date": DATE}]}},
@@ -190,7 +190,7 @@ class TestFetchDay(unittest.TestCase):
         for bad in bad_caches:
             with tempfile.TemporaryDirectory() as tmp:
                 client = self.make_client(
-                    self.full_transport(), tmp, clock=lambda: 1_000_100.0)
+                    self.full_transport(), tmp, clock=lambda: 1798675300.0)
                 cache_file = client._cache_file(DATE)
                 cache_file.parent.mkdir(parents=True)
                 cache_file.write_text(json.dumps(bad))
@@ -291,6 +291,105 @@ class TestFetchDay(unittest.TestCase):
         # 10 section calls, clock never advances: 9 waits of 1.1s
         self.assertEqual(len(sleeps), 9)
         self.assertTrue(all(abs(s - 1.1) < 1e-9 for s in sleeps))
+
+
+    def test_incomplete_utc_day_is_refused(self):
+        import datetime
+        today_utc = datetime.datetime.now(
+            datetime.timezone.utc).date().isoformat()
+        transport = self.full_transport()
+        with tempfile.TemporaryDirectory() as tmp:
+            client = self.make_client(transport, tmp)
+            with self.assertRaises(NewsError):
+                client.fetch_day(today_utc)
+            with self.assertRaises(NewsError):
+                client.fetch_day("2999-01-01")
+        self.assertEqual(transport.urls, [])
+
+    def test_cache_with_nan_fetched_at_or_bare_article_is_a_miss(self):
+        good_article = {
+            "id": "sport/1", "topic": "sports", "title": "T",
+            "url": "https://x", "published_date": DATE, "body": "b" * 600,
+        }
+        bad_caches = [
+            '{"fetched_at": NaN, "topics": {}}',
+            json.dumps({"fetched_at": 1798675200.0, "topics": {
+                "sports": [{"published_date": DATE, "topic": "WRONG"}],
+                "entertainment": [dict(good_article,
+                                       topic="entertainment")],
+                "current_affairs": [dict(good_article,
+                                         topic="current_affairs")]}}),
+        ]
+        for bad in bad_caches:
+            with tempfile.TemporaryDirectory() as tmp:
+                client = self.make_client(
+                    self.full_transport(), tmp,
+                    clock=lambda: 1798675300.0)
+                cache_file = client._cache_file(DATE)
+                cache_file.parent.mkdir(parents=True)
+                cache_file.write_text(bad)
+                result = client.fetch_day(DATE)
+                self.assertEqual(result["sports"][0]["title"],
+                                 "A headline")
+
+    def test_non_string_id_is_dropped_not_crash(self):
+        bad = item("sport/bad")
+        bad["id"] = ["x"]
+        transport = FakeTransport(all_sections({
+            "sport": [bad, item("sport/1")],
+            "film": [item("film/1")], "politics": [item("politics/1")],
+        }))
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.make_client(transport, tmp).fetch_day(DATE)
+        self.assertEqual([a["id"] for a in result["sports"]], ["sport/1"])
+
+    def test_article_cut_by_cap_can_serve_another_topic(self):
+        transport = FakeTransport(all_sections({
+            "sport": [item("sport/1")],
+            "film": [item(f"film/{i}", body="word " * (300 + i))
+                     for i in range(8)] + [item("shared/1")],
+            "politics": [item("shared/1")],
+        }))
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.make_client(transport, tmp).fetch_day(DATE)
+        self.assertEqual([a["id"] for a in result["current_affairs"]],
+                         ["shared/1"])
+
+    def test_pagination_fetches_page_two_when_section_is_short(self):
+        def paged(url, headers, timeout):
+            params = urllib.parse.parse_qs(
+                urllib.parse.urlparse(url).query)
+            section, page = params["section"][0], params["page"][0]
+            if section == "sport" and page == "1":
+                results = [item(f"sport/short{i}", body="tiny")
+                           for i in range(50)]
+                pages = 2
+            elif section == "sport":
+                results, pages = [item("sport/long")], 2
+            elif section in ("film", "politics"):
+                results, pages = [item(f"{section}/1")], 1
+            else:
+                results, pages = [], 1
+            return 200, {}, json.dumps({"response": {
+                "status": "ok", "pages": pages, "results": results}})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.make_client(paged, tmp).fetch_day(DATE)
+        self.assertEqual([a["id"] for a in result["sports"]],
+                         ["sport/long"])
+
+    def test_garbled_200_is_retried(self):
+        responses = [(200, {}, "<html>not json</html>")]
+        good = self.full_transport()
+
+        def flaky(url, headers, timeout):
+            if responses:
+                return responses.pop(0)
+            return good(url, headers, timeout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.make_client(flaky, tmp).fetch_day(DATE)
+        self.assertEqual(len(result["sports"]), 1)
 
 
 if __name__ == "__main__":

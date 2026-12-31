@@ -16,6 +16,7 @@ import os
 import pathlib
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 API_ROOT = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -32,6 +33,9 @@ def redact(text, secret):
     (truncating first can slice through the secret and leak its start)."""
     if secret:
         text = text.replace(secret, "***")
+        encoded = urllib.parse.quote_plus(secret)
+        if encoded != secret:
+            text = text.replace(encoded, "***")
     return text[:200]
 
 

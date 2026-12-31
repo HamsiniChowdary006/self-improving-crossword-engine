@@ -91,6 +91,15 @@ class GuardianNews:
         checker requires source date == news_date).
         """
         news_date = datetime.date.fromisoformat(news_date).isoformat()
+        utc_today = datetime.datetime.fromtimestamp(
+            self.clock(), datetime.timezone.utc).date()
+        if datetime.date.fromisoformat(news_date) >= utc_today:
+            # An incomplete UTC day must never be cached or built on:
+            # rerunning after it completes would serve the partial pool.
+            raise NewsError(
+                f"{news_date} is not a complete UTC day yet "
+                f"(complete after 05:30 IST the next morning)"
+            )
         self._sweep_cache()
         cached = self._read_cache(news_date)
         if cached is not None:
@@ -105,12 +114,15 @@ class GuardianNews:
                 for article in self._fetch_section(news_date, section):
                     if article["id"] in seen:
                         continue
-                    seen.add(article["id"])
                     article["topic"] = topic
                     section_articles.append(article)
                 section_articles.sort(
                     key=lambda a: len(a["body"]), reverse=True)
-                articles.extend(section_articles[:MAX_PER_SECTION])
+                kept = section_articles[:MAX_PER_SECTION]
+                # Only kept articles claim their id: one cut by this
+                # section's cap may still serve another topic.
+                seen.update(a["id"] for a in kept)
+                articles.extend(kept)
             articles.sort(key=lambda a: len(a["body"]), reverse=True)
             by_topic[topic] = articles[:MAX_PER_TOPIC]
         empty = [t for t, a in by_topic.items() if not a]
@@ -126,37 +138,49 @@ class GuardianNews:
     # -- internals ------------------------------------------------------
 
     def _fetch_section(self, news_date, section):
-        params = {
-            "api-key": self.api_key,
-            "from-date": news_date,
-            "to-date": news_date,
-            "section": section,
-            "type": "article",
-            "show-fields": "headline,bodyText",
-            "page-size": "50",
-            "order-by": "newest",
-        }
-        url = f"{API_ROOT}?{urllib.parse.urlencode(params)}"
-        data = self._get_json(url)
-        response = data.get("response") if isinstance(data, dict) else None
-        if not isinstance(response, dict) or response.get("status") != "ok":
-            message = ""
-            if isinstance(response, dict):
-                message = str(response.get("message", ""))
-            raise NewsError(
-                f"Guardian API error for section {section}: "
-                f"{redact(message, self.api_key)}"
-            )
-        results = response.get("results")
-        if not isinstance(results, list):
-            raise NewsError(f"Guardian returned no results list for {section}")
-        articles = []
-        for item in results:
-            if not isinstance(item, dict):
-                continue
-            article = self._to_article(item, news_date)
-            if article is not None:
-                articles.append(article)
+        """Usable articles from one section. Newest first, 50 per page;
+        further pages are fetched while the section is still short of
+        MAX_PER_SECTION usable articles (busy sections publish far more
+        than 50 a day, and the newest slice alone can be all short
+        pieces)."""
+        articles, page, pages = [], 1, 1
+        while page <= pages and len(articles) < MAX_PER_SECTION:
+            params = {
+                "api-key": self.api_key,
+                "from-date": news_date,
+                "to-date": news_date,
+                "section": section,
+                "type": "article",
+                "show-fields": "headline,bodyText",
+                "page-size": "50",
+                "order-by": "newest",
+                "page": str(page),
+            }
+            url = f"{API_ROOT}?{urllib.parse.urlencode(params)}"
+            data = self._get_json(url)
+            response = data.get("response") if isinstance(data, dict) else None
+            if not isinstance(response, dict) \
+                    or response.get("status") != "ok":
+                message = ""
+                if isinstance(response, dict):
+                    message = str(response.get("message", ""))
+                raise NewsError(
+                    f"Guardian API error for section {section}: "
+                    f"{redact(message, self.api_key)}"
+                )
+            results = response.get("results")
+            if not isinstance(results, list):
+                raise NewsError(
+                    f"Guardian returned no results list for {section}")
+            total_pages = response.get("pages")
+            pages = total_pages if isinstance(total_pages, int) else 1
+            for item in results:
+                if not isinstance(item, dict):
+                    continue
+                article = self._to_article(item, news_date)
+                if article is not None:
+                    articles.append(article)
+            page += 1
         return articles
 
     @staticmethod
@@ -167,7 +191,9 @@ class GuardianNews:
         title = fields.get("headline") or item.get("webTitle") or ""
         body = fields.get("bodyText") or ""
         published = item.get("webPublicationDate") or ""
-        if not all(isinstance(v, str) for v in (title, body, published)):
+        if not all(isinstance(v, str) for v in (
+                title, body, published,
+                item.get("id"), item.get("webUrl"))):
             return None
         title, body, published = title.strip(), body.strip(), published[:10]
         if not title or not item.get("webUrl") or not item.get("id"):
@@ -199,17 +225,18 @@ class GuardianNews:
                 try:
                     return json.loads(text)
                 except ValueError as error:
-                    raise NewsError(
+                    last_error = NewsError(
                         f"Guardian returned invalid JSON: {error}"
-                    ) from error
+                    )
+                    status = None  # garbled 200: retry like a 5xx
             if status is not None and status != 429 and status < 500:
                 # Never include the URL: it carries the API key.
                 raise NewsError(
-                    f"Guardian API returned {status}: {self._redact(text)}"
+                    f"Guardian API returned {status}: {redact(text, self.api_key)}"
                 )
             if status is not None:
                 last_error = NewsError(
-                    f"Guardian API returned {status}: {self._redact(text)}"
+                    f"Guardian API returned {status}: {redact(text, self.api_key)}"
                 )
             if attempt + 1 < self.max_attempts:
                 self.sleep(self._retry_delay(resp_headers, attempt))
@@ -221,9 +248,6 @@ class GuardianNews:
         wait = self.min_interval - (self.monotonic() - self._last_call_at)
         if wait > 0:
             self.sleep(wait)
-
-    def _redact(self, text):
-        return redact(text, self.api_key)
 
     @staticmethod
     def _retry_delay(headers, attempt):
@@ -250,7 +274,17 @@ class GuardianNews:
             if path.suffix not in (".json", ".tmp"):
                 continue
             try:
-                if self.clock() - path.stat().st_mtime > CACHE_TTL_SECONDS:
+                stamp = path.stat().st_mtime
+                if path.suffix == ".json":
+                    try:
+                        fetched_at = json.loads(
+                            path.read_text())["fetched_at"]
+                        if isinstance(fetched_at, (int, float)) and \
+                                math.isfinite(fetched_at):
+                            stamp = fetched_at
+                    except (ValueError, KeyError, TypeError, OSError):
+                        pass
+                if self.clock() - stamp > CACHE_TTL_SECONDS:
                     path.unlink(missing_ok=True)
             except OSError:
                 pass
@@ -263,7 +297,8 @@ class GuardianNews:
             data = json.loads(cache_file.read_text())
             fetched_at = data["fetched_at"]
             topics = data["topics"]
-            if not isinstance(fetched_at, (int, float)):
+            if not isinstance(fetched_at, (int, float)) or \
+                    not math.isfinite(fetched_at):
                 raise ValueError("bad fetched_at")
             age = self.clock() - fetched_at
             if age < 0 or age > CACHE_TTL_SECONDS:
@@ -272,12 +307,18 @@ class GuardianNews:
             if not isinstance(topics, dict) or \
                     set(topics) != set(TOPIC_SECTIONS):
                 raise ValueError("bad topics")
-            for articles in topics.values():
+            for topic, articles in topics.items():
                 if not isinstance(articles, list) or not articles:
                     raise ValueError("bad article list")
                 for article in articles:
-                    if article["published_date"] != news_date:
-                        raise ValueError("cached article has wrong date")
+                    if not isinstance(article, dict) or \
+                            article.get("published_date") != news_date or \
+                            article.get("topic") != topic or \
+                            not all(isinstance(article.get(field), str)
+                                    and article[field]
+                                    for field in ("id", "title", "url",
+                                                  "body")):
+                        raise ValueError("cached article is unusable")
             return topics
         except (ValueError, KeyError, TypeError, OSError):
             return None  # unusable cache: refetch live
