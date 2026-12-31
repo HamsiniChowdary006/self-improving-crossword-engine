@@ -15,6 +15,7 @@ import copy
 import datetime
 import json
 import pathlib
+import re
 import sys
 
 import check_puzzle
@@ -34,8 +35,10 @@ def run_rounds(llm, news, personas, initial_policy, dates, out_dir, seed=0):
     out_dir.mkdir(parents=True, exist_ok=True)
     state = _load_state(out_dir, dates, initial_policy, seed)
     if state.get("pending_log"):
-        # Crash after checkpoint, before log append: flush first; the
-        # logger guard makes this safe if it actually landed.
+        # Crash after checkpoint, before log append: flush first, but
+        # only if the log still holds every earlier round intact.
+        _verify_log(out_dir, state["completed_rounds"],
+                    pending=state["pending_log"])
         append_round(out_dir / "improvement_log.md", state["pending_log"])
         state["pending_log"] = None
         _write_json(out_dir / "state.json", state)
@@ -88,7 +91,7 @@ def run_rounds(llm, news, personas, initial_policy, dates, out_dir, seed=0):
                           for p in puzzle["plays"])
               + f" | score {report['score']} | "
               + ("; ".join(report["changes"]) or "no change")
-              + f" | calls {_calls(llm) - calls_before}")
+              + f" | live calls {_calls(llm) - calls_before}")
     return state["policy"]
 
 
@@ -99,8 +102,15 @@ def run_final(llm, news, personas, policy, dates, out_dir, seed=100):
     for index, news_date in enumerate(dates):
         existing = out_dir / f"final-{index + 1}.json"
         if existing.exists():
-            puzzle = json.loads(existing.read_text(encoding="utf-8"))
+            try:
+                puzzle = json.loads(existing.read_text(encoding="utf-8"))
+            except (ValueError, OSError) as error:
+                raise RuntimeError(
+                    f"{existing} is corrupt ({error}); "
+                    "use a fresh --out folder") from error
             if puzzle.get("news_date") == news_date \
+                    and puzzle.get("puzzle_id", "").endswith(
+                        f"-v{policy['version']}") \
                     and not check_puzzle.check(puzzle):
                 print(f"final {index + 1} {news_date}: already done, skipped")
                 continue
@@ -119,7 +129,7 @@ def run_final(llm, news, personas, policy, dates, out_dir, seed=100):
                           for p in puzzle["plays"])
               + (f" | relaxations {meta['relaxations']}"
                  if meta["relaxations"] else "")
-              + f" | calls {_calls(llm) - calls_before}")
+              + f" | live calls {_calls(llm) - calls_before}")
 
 
 def _settings(policy):
@@ -138,38 +148,74 @@ def _calls(llm):
     return getattr(llm, "calls_made", 0)
 
 
+def _verify_log(out_dir, completed_rounds, pending=None):
+    path = out_dir / "improvement_log.md"
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    last = completed_rounds - (1 if pending else 0)
+    for index in range(last):
+        if f"## Round {index + 1} —" not in text:
+            raise RuntimeError(
+                f"improvement_log.md in {out_dir} is missing round "
+                f"{index + 1}; use a fresh --out folder")
+    if pending and f"## Round {pending['round']} —" in text \
+            and pending["lesson"] not in text:
+        raise RuntimeError(
+            f"improvement_log.md in {out_dir} has a truncated round "
+            f"{pending['round']} entry; use a fresh --out folder")
+
+
 def _load_state(out_dir, dates, initial_policy, seed):
     path = out_dir / "state.json"
-    if path.exists():
+    if not path.exists():
+        leftovers = sorted(out_dir.glob("round-*.json")) + (
+            [out_dir / "improvement_log.md"]
+            if (out_dir / "improvement_log.md").exists() else [])
+        if leftovers:
+            raise RuntimeError(
+                f"{out_dir} has outputs but no checkpoint "
+                f"({[p.name for p in leftovers]}); rerunning would "
+                "desynchronise the log from the puzzles — "
+                "use a fresh --out folder")
+        return {
+            "dates": list(dates),
+            "seed": seed,
+            "completed_rounds": 0,
+            "policy": copy.deepcopy(initial_policy),
+            "best_policy": None,
+            "best_score": None,
+            "tried_settings": [],
+            "pending_log": None,
+        }
+    try:
         state = json.loads(path.read_text(encoding="utf-8"))
-        if state["dates"] != list(dates) or state.get("seed") != seed:
+        completed = state["completed_rounds"]
+        checkpoint_dates = state["dates"]
+    except (ValueError, OSError, KeyError, TypeError) as error:
+        raise RuntimeError(
+            f"checkpoint {path} is corrupt ({error}); "
+            "use a fresh --out folder") from error
+    if checkpoint_dates != list(dates) or state.get("seed") != seed:
+        raise RuntimeError(
+            f"checkpoint in {out_dir} is for dates {checkpoint_dates} "
+            f"seed {state.get('seed')}, not {list(dates)} seed {seed}; "
+            "use a fresh --out folder")
+    for index in range(completed):
+        round_file = out_dir / f"round-{index + 1}.json"
+        try:
+            puzzle = json.loads(round_file.read_text(encoding="utf-8"))
+        except (ValueError, OSError) as error:
             raise RuntimeError(
-                f"checkpoint in {out_dir} is for dates {state['dates']} "
-                f"seed {state.get('seed')}, not {list(dates)} seed {seed}; "
-                "use a fresh --out folder")
-        for index in range(state["completed_rounds"]):
-            if not (out_dir / f"round-{index + 1}.json").exists():
-                raise RuntimeError(
-                    f"checkpoint says {state['completed_rounds']} rounds "
-                    f"done but round-{index + 1}.json is missing in "
-                    f"{out_dir}; use a fresh --out folder")
-        if state["completed_rounds"] and not state.get("pending_log") \
-                and not (out_dir / "improvement_log.md").exists():
+                f"{round_file} is missing or corrupt ({error}); "
+                "use a fresh --out folder") from error
+        if puzzle.get("news_date") != dates[index] \
+                or check_puzzle.check(puzzle):
             raise RuntimeError(
-                f"improvement_log.md is missing in {out_dir}; "
+                f"{round_file} does not verify for {dates[index]}; "
                 "use a fresh --out folder")
-        print(f"resuming: {state['completed_rounds']} rounds done")
-        return state
-    return {
-        "dates": list(dates),
-        "seed": seed,
-        "completed_rounds": 0,
-        "policy": copy.deepcopy(initial_policy),
-        "best_policy": None,
-        "best_score": None,
-        "tried_settings": [],
-        "pending_log": None,
-    }
+    if completed and not state.get("pending_log"):
+        _verify_log(out_dir, completed)
+    print(f"resuming: {completed} rounds done")
+    return state
 
 
 def _write_json(path, data):
@@ -189,6 +235,8 @@ def validate_dates(dates, final_dates):
             return "final dates must be unseen: no overlap with rounds"
     utc_today = datetime.datetime.now(datetime.timezone.utc).date()
     for value in list(dates) + list(final_dates or []):
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            return f"bad date {value!r}: use YYYY-MM-DD"
         try:
             parsed = datetime.date.fromisoformat(value)
         except ValueError:

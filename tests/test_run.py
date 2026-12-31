@@ -168,5 +168,56 @@ class TestRunRounds(unittest.TestCase):
             good, ["2026-13-01", "2026-12-26", "2026-12-27"]))
 
 
+    def test_state_deleted_with_outputs_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_rounds(FakeLLM(), FakeNews(), PERSONAS, POLICY,
+                       DATES, tmp, seed=8)
+            (pathlib.Path(tmp) / "state.json").unlink()
+            with self.assertRaises(RuntimeError):
+                run_rounds(FakeLLM(), FakeNews(), PERSONAS, POLICY,
+                           DATES, tmp, seed=8)
+
+    def test_final_policy_mismatch_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_final(FakeLLM(), FakeNews(), PERSONAS, POLICY,
+                      ["2026-12-30"], tmp, seed=8)
+            newer = {**POLICY, "version": 6}
+            with self.assertRaises(RuntimeError):
+                run_final(FakeLLM(), FakeNews(), PERSONAS, newer,
+                          ["2026-12-30"], tmp, seed=8)
+
+    def test_corrupt_round_file_on_resume_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_rounds(FakeLLM(), FakeNews(), PERSONAS, POLICY,
+                       DATES, tmp, seed=8)
+            (pathlib.Path(tmp) / "round-1.json").write_text("corrupt")
+            with self.assertRaises(RuntimeError):
+                run_rounds(FakeLLM(), FakeNews(), PERSONAS, POLICY,
+                           DATES, tmp, seed=8)
+
+    def test_pending_log_flush_on_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_rounds(FakeLLM(), FakeNews(), PERSONAS, POLICY,
+                       DATES[:1], tmp, seed=8)
+            out = pathlib.Path(tmp)
+            state = json.loads((out / "state.json").read_text())
+            # Simulate crash after checkpoint, before log append:
+            # remove round 1 from log, mark it pending.
+            (out / "improvement_log.md").write_text("# Improvement log\n\n")
+            state["pending_log"] = {
+                "round": 1, "news_date": DATES[0], "policy_version": 1,
+                "plays": [{"persona": p, "words_solved": 8}
+                          for p in PERSONAS],
+                "score": 6, "relaxations": [], "changes": [],
+                "lesson": "pending lesson", "rolled_back": False,
+            }
+            (out / "state.json").write_text(json.dumps(state))
+            run_rounds(FakeLLM(), FakeNews(), PERSONAS, POLICY,
+                       DATES[:1], tmp, seed=8)
+            log = (out / "improvement_log.md").read_text()
+            self.assertEqual(log.count("## Round 1"), 1)
+            self.assertIn("pending lesson", log)
+
+
 if __name__ == "__main__":
     unittest.main()
