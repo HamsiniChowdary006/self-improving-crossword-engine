@@ -2,7 +2,6 @@
 
 Run: python3 -m unittest discover -s tests
 """
-import json
 import pathlib
 import sys
 import unittest
@@ -168,6 +167,18 @@ class TestCreatePuzzle(unittest.TestCase):
         with self.assertRaises(CreatorError):
             create_puzzle(llm, bad, ARTICLES, DATE)
         self.assertEqual(llm.calls, [])
+
+
+    def test_all_name_pool_fails_instead_of_hanging(self):
+        class NameLLM(FakeLLM):
+            def generate_json(self, prompt, **kwargs):
+                reply = super().generate_json(prompt, **kwargs)
+                for c in reply["candidates"]:
+                    c["kind"] = "name"
+                return reply
+
+        with self.assertRaises(CreatorError):
+            create_puzzle(NameLLM(), POLICY, ARTICLES, DATE)
 
 
 class TestValidateCandidate(unittest.TestCase):

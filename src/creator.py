@@ -21,7 +21,12 @@ TOPICS = ("sports", "entertainment", "current_affairs")
 CANDIDATES_PER_TOPIC = 12
 ARTICLES_PER_TOPIC = 12
 BODY_EXCERPT_CHARS = 800
-MAX_GRID_TRIES = 40  # shared across all fallback stages
+# Grid-try budget per fallback stage, reserved so a hard initial pool
+# cannot starve the relaxations that would save the puzzle.
+STAGE_BUDGETS = {"initial": 16, "more_candidates": 12,
+                 "headline": 6, "topic_mix": 6}
+MAX_DRAWS = 500     # subset sampling cap per stage
+MAX_PER_SOURCE = 2  # chosen words sharing one source article
 MAX_NAMES = 2
 
 CLUE_STYLE_GUIDE = {
@@ -40,13 +45,18 @@ def create_puzzle(llm, policy, articles_by_topic, news_date, seed=0):
     _validate_policy(policy)
     for topic in TOPICS:
         for article in articles_by_topic.get(topic, []):
+            if not all(isinstance(article.get(field), str) and article[field]
+                       for field in ("id", "title", "url", "body")):
+                raise CreatorError(
+                    f"article {article.get('id')} missing id/title/url/body")
             if article.get("published_date") != news_date:
                 raise CreatorError(
                     f"article {article.get('id')} is dated "
                     f"{article.get('published_date')}, not {news_date}"
                 )
+    if not isinstance(seed, int) or isinstance(seed, bool):
+        raise CreatorError(f"seed must be an int, got {seed!r}")
     rng = random.Random(seed)
-    budget = [MAX_GRID_TRIES]
     candidates = {
         topic: _generate_candidates(
             llm, policy, topic, articles_by_topic.get(topic, []), exclude=set()
@@ -57,7 +67,7 @@ def create_puzzle(llm, policy, articles_by_topic, news_date, seed=0):
 
     result = _try_select(
         candidates, policy["topic_mix"], policy["headline_answers"],
-        rng, budget)
+        rng, [STAGE_BUDGETS["initial"]])
     if result is None:
         # Fallback 1: more candidates, including other lengths.
         relaxations.append("more_candidates")
@@ -72,9 +82,10 @@ def create_puzzle(llm, policy, articles_by_topic, news_date, seed=0):
             )
         result = _try_select(
             candidates, policy["topic_mix"], policy["headline_answers"],
-            rng, budget)
+            rng, [STAGE_BUDGETS["more_candidates"]])
     if result is None:
         # Fallback 2: headline count by 1, per topic, either direction.
+        budget = [STAGE_BUDGETS["headline"]]
         for topic in TOPICS:
             for delta in (-1, 1):
                 headline = dict(policy["headline_answers"])
@@ -90,6 +101,7 @@ def create_puzzle(llm, policy, articles_by_topic, news_date, seed=0):
                 break
     if result is None:
         # Fallback 3: topic mix by 1, still totalling 8, 2-4 per topic.
+        budget = [STAGE_BUDGETS["topic_mix"]]
         for give in TOPICS:
             for take in TOPICS:
                 if give == take:
@@ -162,12 +174,17 @@ def _try_select(candidates, topic_mix, headline_answers, rng, budget):
             return None
         rng.shuffle(combos)
         per_topic_combos.append(combos[:60])
-    while budget[0] > 0:
+    draws = 0
+    while budget[0] > 0 and draws < MAX_DRAWS:
+        draws += 1
         chosen = [c for combos in per_topic_combos
                   for c in rng.choice(combos)]
         if len({c["answer"] for c in chosen}) != 8:
             continue
         if sum(1 for c in chosen if c["kind"] == "name") > MAX_NAMES:
+            continue
+        sources = [c["source"]["url"] for c in chosen]
+        if any(sources.count(url) > MAX_PER_SOURCE for url in set(sources)):
             continue
         budget[0] -= 1
         placed = place(
@@ -188,7 +205,12 @@ def _generate_candidates(llm, policy, topic, articles, exclude):
     raw = reply.get("candidates") if isinstance(reply, dict) else None
     if not isinstance(raw, list):
         raise CreatorError(f"model returned no candidate list for {topic}")
-    by_id = {a["id"]: a for a in articles}
+    # Grounding is checked against exactly what the model was shown:
+    # the prompted articles and excerpt text, not the full bodies.
+    by_id = {
+        a["id"]: {**a, "body": a["body"][:BODY_EXCERPT_CHARS]}
+        for a in articles[:ARTICLES_PER_TOPIC]
+    }
     valid, seen = [], set(exclude)
     for item in raw[: CANDIDATES_PER_TOPIC * 3]:
         candidate = _validate_candidate(item, topic, by_id)
@@ -218,8 +240,8 @@ def _validate_candidate(item, topic, articles_by_id):
     if answer.lower() in re.sub(r"[^a-z]", "", clue.lower()):
         return None  # checker rule: clue must not contain the answer
     if len(answer) >= 5 and answer[:4].lower() in \
-            re.sub(r"[^a-z]", "", clue.lower()):
-        return None  # clue gives away the answer's stem
+            re.findall(r"[a-z]+", clue.lower()):
+        return None  # clue gives away the answer's stem as a word
     # The answer must be grounded in its source article as a whole word
     # (CAT inside "Category" is not in the news), plural allowed.
     pattern = rf"\b{answer}(?:e?s)?\b"
@@ -231,7 +253,7 @@ def _validate_candidate(item, topic, articles_by_id):
     headline_findable = item.get("headline_findable") is True and \
         bool(re.search(pattern, article["title"], re.IGNORECASE))
     kind = "name" if item.get("kind") == "name" or \
-        _looks_like_name(answer, text) else "familiar"
+        _looks_like_name(answer, article["body"]) else "familiar"
     return {
         "answer": answer,
         "clue": clue,
@@ -282,6 +304,10 @@ def _validate_policy(policy):
     if set(style) != set(TOPICS) or not all(
             style[t] in CLUE_STYLE_GUIDE for t in TOPICS):
         raise CreatorError(f"bad clue_style: {style}")
+    lessons = policy.get("lessons", [])
+    if not isinstance(lessons, list) or not all(
+            isinstance(lesson, str) for lesson in lessons):
+        raise CreatorError(f"bad lessons: {lessons!r}")
 
 
 def _candidate_prompt(policy, topic, articles, exclude):
