@@ -16,6 +16,7 @@ import os
 import pathlib
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 API_ROOT = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -25,6 +26,17 @@ USER_AGENT = "self-improving-crossword-engine/0.1"
 
 class LLMError(RuntimeError):
     pass
+
+
+def redact(text, secret):
+    """Error-body text safe to log: secret removed first, then truncated
+    (truncating first can slice through the secret and leak its start)."""
+    if secret:
+        text = text.replace(secret, "***")
+        encoded = urllib.parse.quote_plus(secret)
+        if encoded != secret:
+            text = text.replace(encoded, "***")
+    return text[:200]
 
 
 def load_env(path=".env"):
@@ -215,9 +227,7 @@ class LLMClient:
         raise last_error or LLMError("model call failed")
 
     def _redact(self, text):
-        if self.api_key:
-            text = text.replace(self.api_key, "***")
-        return text[:200]
+        return redact(text, self.api_key)
 
     @staticmethod
     def _retry_delay(headers, attempt):
