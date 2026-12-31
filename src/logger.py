@@ -37,12 +37,12 @@ def append_round(path, entry):
     lines.append(f"- Lesson: {entry['lesson']}")
     lines.append("")
     existing = path.read_text(encoding="utf-8") if path.exists() else ""
-    heading = lines[0]
-    if heading in existing:
-        return  # rerun after a crash must not duplicate a round
+    if f"## Round {entry['round']} —" in existing:
+        return False  # rerun after a crash must not duplicate a round
     with path.open("a", encoding="utf-8") as log:
         if not existing:
             log.write("# Improvement log\n\n")
         elif not existing.endswith("\n"):
             log.write("\n\n")
         log.write("\n".join(lines) + "\n")
+    return True

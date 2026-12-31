@@ -22,17 +22,23 @@ MAX_LESSONS = 5
 
 def score(plays):
     """Total distance from the 5-6 target range across personas."""
+    _validate_plays(plays)
     return sum(
         max(0, 5 - play["words_solved"], play["words_solved"] - 6)
         for play in plays
     )
 
 
-def improve(policy, plays, best_policy=None, best_score=None):
+def improve(policy, plays, best_policy=None, best_score=None,
+            tried_settings=None):
     """Returns (new_policy, report).
 
     report: {score, changes, lesson, rolled_back}
-    best_policy/best_score describe the best round before this one.
+    best_policy is the policy that produced best_score (the best round
+    before this one) — not the policy improvement returned after it.
+    tried_settings is an iterable of settings dicts already played;
+    a mix shift back to tried settings is refused, so the creator does
+    not spend rounds undoing its own previous change.
     """
     _validate_plays(plays)
     current_score = score(plays)
@@ -57,6 +63,8 @@ def improve(policy, plays, best_policy=None, best_score=None):
     new_policy = copy.deepcopy(policy)
     new_policy["version"] = policy["version"] + 1
     changes = []
+    changed_topics = set()
+    tried = {_settings_key(t) for t in (tried_settings or [])}
     # Largest deviation first, so the 2-change budget goes where it hurts.
     ranked = sorted(
         plays,
@@ -68,16 +76,17 @@ def improve(policy, plays, best_policy=None, best_score=None):
         solved = play["words_solved"]
         topic = PERSONA_TOPIC[play["persona"]]
         if solved < 5:
-            change = _make_easier(new_policy, topic, plays)
+            change = _make_easier(new_policy, topic, plays, tried)
         elif solved > 6:
-            change = _make_harder(new_policy, topic, plays)
+            change = _make_harder(new_policy, topic, plays, tried)
         else:
             continue
         if change:
             changes.append(change)
+            changed_topics.add(topic)
 
     if changes:
-        lesson = _lesson(plays, changes)
+        lesson = _lesson(plays, changes, changed_topics)
     elif current_score == 0:
         lesson = (
             "All personas solved 5-6 of 8; policy unchanged apart from "
@@ -90,7 +99,7 @@ def improve(policy, plays, best_policy=None, best_score=None):
             if not 5 <= p["words_solved"] <= 6
         )
         lesson = (
-            f"{out}, but every lever for them is already at its limit; "
+            f"{out}, but no lever could be moved this round; "
             "policy unchanged."
         )
     new_policy["lessons"] = _with_lesson(policy, lesson)
@@ -102,7 +111,7 @@ def improve(policy, plays, best_policy=None, best_score=None):
     }
 
 
-def _make_easier(policy, topic, plays):
+def _make_easier(policy, topic, plays, tried):
     """One step easier for this persona: headline first (their lever),
     then clue style, then topic mix."""
     if policy["headline_answers"][topic] < policy["topic_mix"][topic]:
@@ -112,10 +121,10 @@ def _make_easier(policy, topic, plays):
     if step > 0:
         policy["clue_style"][topic] = CLUE_STEPS[step - 1]
         return f"clue_style.{topic} -> {CLUE_STEPS[step - 1]}"
-    return _shift_mix(policy, plays, toward=topic)
+    return _shift_mix(policy, plays, tried, toward=topic)
 
 
-def _make_harder(policy, topic, plays):
+def _make_harder(policy, topic, plays, tried):
     if policy["headline_answers"][topic] > 0:
         policy["headline_answers"][topic] -= 1
         return f"headline_answers.{topic} -1"
@@ -123,10 +132,10 @@ def _make_harder(policy, topic, plays):
     if step < len(CLUE_STEPS) - 1:
         policy["clue_style"][topic] = CLUE_STEPS[step + 1]
         return f"clue_style.{topic} -> {CLUE_STEPS[step + 1]}"
-    return _shift_mix(policy, plays, away_from=topic)
+    return _shift_mix(policy, plays, tried, away_from=topic)
 
 
-def _shift_mix(policy, plays, toward=None, away_from=None):
+def _shift_mix(policy, plays, tried, toward=None, away_from=None):
     mix = policy["topic_mix"]
     solved = {PERSONA_TOPIC[p["persona"]]: p["words_solved"] for p in plays}
     if toward is not None:
@@ -142,6 +151,10 @@ def _shift_mix(policy, plays, toward=None, away_from=None):
         donor = max(donors, key=lambda t: (solved[t], mix[t]))
         mix[toward] += 1
         mix[donor] -= 1
+        if _settings_key(policy) in tried:
+            mix[toward] -= 1
+            mix[donor] += 1
+            return None
         return f"topic_mix.{toward} +1, topic_mix.{donor} -1"
     receivers = [t for t in mix if t != away_from and mix[t] < 4]
     if mix[away_from] <= 2 or not receivers:
@@ -149,6 +162,10 @@ def _shift_mix(policy, plays, toward=None, away_from=None):
     receiver = min(receivers, key=lambda t: (solved[t], mix[t]))
     mix[away_from] -= 1
     mix[receiver] += 1
+    if _settings_key(policy) in tried:
+        mix[away_from] += 1
+        mix[receiver] -= 1
+        return None
     return f"topic_mix.{away_from} -1, topic_mix.{receiver} +1"
 
 
@@ -157,10 +174,20 @@ def _settings(policy):
             policy["clue_style"])
 
 
+def _settings_key(policy):
+    return (
+        tuple(sorted(policy["topic_mix"].items())),
+        tuple(sorted(policy["headline_answers"].items())),
+        tuple(sorted(policy["clue_style"].items())),
+    )
+
+
 def _validate_plays(plays):
+    if not isinstance(plays, list):
+        raise ValueError(f"plays must be a list, got {type(plays).__name__}")
     personas = [p.get("persona") if isinstance(p, dict) else None
                 for p in plays]
-    if sorted(personas) != sorted(PERSONA_TOPIC):
+    if len(personas) != 3 or set(personas) != set(PERSONA_TOPIC):
         raise ValueError(
             f"plays must be exactly the three personas, got {personas!r}")
     for play in plays:
@@ -171,11 +198,19 @@ def _validate_plays(plays):
                 f"{play['persona']}: bad words_solved {solved!r}")
 
 
-def _lesson(plays, changes):
+def _lesson(plays, changes, changed_topics):
     solved = ", ".join(
         f"{p['persona']} solved {p['words_solved']}/8" for p in plays
     )
-    return f"{solved}. Changed: {'; '.join(changes)}."
+    lesson = f"{solved}. Changed: {'; '.join(changes)}."
+    unaddressed = [
+        p["persona"] for p in plays
+        if not 5 <= p["words_solved"] <= 6
+        and PERSONA_TOPIC[p["persona"]] not in changed_topics
+    ]
+    if unaddressed:
+        lesson += f" No lever moved for {', '.join(unaddressed)} this round."
+    return lesson
 
 
 def _with_lesson(policy, lesson):

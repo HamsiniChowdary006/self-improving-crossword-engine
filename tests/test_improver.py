@@ -111,18 +111,23 @@ class TestImprove(unittest.TestCase):
         _, report = improve(policy, plays(1, 5, 5))
         self.assertEqual(report["changes"], [])
         self.assertIn("sports_fan solved 1/8", report["lesson"])
-        self.assertIn("at its limit", report["lesson"])
+        self.assertIn("no lever could be moved", report["lesson"])
 
     def test_mix_shift_never_clamps_headline_silently(self):
         policy = copy.deepcopy(POLICY)
-        policy["headline_answers"] = {"sports": 3, "entertainment": 3,
+        policy["topic_mix"] = {"sports": 2, "entertainment": 3,
+                               "current_affairs": 3}
+        policy["headline_answers"] = {"sports": 2, "entertainment": 3,
                                       "current_affairs": 1}
         policy["clue_style"]["sports"] = "easy"
         new_policy, report = improve(policy, plays(1, 5, 5))
-        # Entertainment would clamp 3->2, so it cannot be the donor;
-        # current_affairs donates instead, headline untouched.
+        # Entertainment would clamp 3->2, so current_affairs donates;
+        # entertainment headline untouched, mix actually shifted.
+        self.assertEqual(new_policy["topic_mix"],
+                         {"sports": 3, "entertainment": 3,
+                          "current_affairs": 2})
         self.assertEqual(new_policy["headline_answers"]["entertainment"], 3)
-        self.assertEqual(sum(new_policy["topic_mix"].values()), 8)
+        self.assertIn("topic_mix.sports +1", report["changes"][0])
 
     def test_repeated_rollback_falls_through_to_rules(self):
         best = copy.deepcopy(POLICY)
@@ -147,10 +152,11 @@ class TestImprove(unittest.TestCase):
         for _ in range(2000):
             round_plays = plays(rng.randint(0, 8), rng.randint(0, 8),
                                 rng.randint(0, 8))
+            played_policy = copy.deepcopy(policy)
             policy, report = improve(policy, round_plays,
                                      best_policy=best, best_score=best_score)
             if best_score is None or report["score"] < best_score:
-                best, best_score = copy.deepcopy(policy), report["score"]
+                best, best_score = played_policy, report["score"]
             self.assertEqual(sum(policy["topic_mix"].values()), 8)
             for topic, count in policy["topic_mix"].items():
                 self.assertTrue(2 <= count <= 4)
