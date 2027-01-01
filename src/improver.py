@@ -125,13 +125,20 @@ def _make_easier(policy, topic, plays, tried):
 
 
 def _make_harder(policy, topic, plays, tried):
-    if policy["headline_answers"][topic] > 0:
-        policy["headline_answers"][topic] -= 1
-        return f"headline_answers.{topic} -1"
+    """One step harder for this persona: clue style first, then headline
+    count, then topic mix. Clue style leads because the persona reads its
+    own topic's articles (headlines only for the rest), so removing a
+    headline-findable answer barely bites (first 5-round run, 26-30 Dec
+    2026: headline cuts left
+    scores at 7-8/8 and the policy rolled back to its start); a harder
+    clue is the lever that actually slows a strong reader down."""
     step = CLUE_STEPS.index(policy["clue_style"][topic])
     if step < len(CLUE_STEPS) - 1:
         policy["clue_style"][topic] = CLUE_STEPS[step + 1]
         return f"clue_style.{topic} -> {CLUE_STEPS[step + 1]}"
+    if policy["headline_answers"][topic] > 0:
+        policy["headline_answers"][topic] -= 1
+        return f"headline_answers.{topic} -1"
     return _shift_mix(policy, plays, tried, away_from=topic)
 
 
