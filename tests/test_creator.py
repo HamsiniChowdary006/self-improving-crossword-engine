@@ -2,14 +2,20 @@
 
 Run: python3 -m unittest discover -s tests
 """
+import itertools
 import pathlib
+import random
+import string
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 import check_puzzle
-from src.creator import CreatorError, _validate_candidate, create_puzzle
+from src.creator import (
+    CreatorError, _try_select, _validate_candidate, create_puzzle,
+)
 
 DATE = "2026-12-30"
 POLICY = {
@@ -179,6 +185,134 @@ class TestCreatePuzzle(unittest.TestCase):
 
         with self.assertRaises(CreatorError):
             create_puzzle(NameLLM(), POLICY, ARTICLES, DATE)
+
+
+class TestTrySelect(unittest.TestCase):
+    def test_longest_combos_are_capped_out_before_sampling(self):
+        # Live smoke test 2027-01-01: random combos fit the grid
+        # 8/40 tries, shortest-combo sampling 27/40. The 60-combo cap
+        # must keep the shortest combos, so a candidate that only
+        # appears in longer combos is never tried.
+        def candidate(answer, headline=False):
+            return {
+                "answer": answer,
+                "headline_findable": headline,
+                "kind": "familiar",
+                "source": {"url": f"https://example.com/{answer.lower()}"},
+            }
+
+        eight_letter = [
+            "AAAAAA" + a + b
+            for a, b in itertools.product(string.ascii_uppercase, repeat=2)
+        ][:70]
+        candidates = {
+            "sports": [candidate("WICKET", True), candidate("MEDAL"),
+                       candidate("SINGER")],
+            "entertainment": [candidate("TRAILER", True),
+                              candidate("ALBUM"), candidate("ACTOR")],
+            # ZZZZZZZZZ second in the pool: without the length sort its
+            # combo is inside the first 60 and gets sampled.
+            "current_affairs": [candidate("CAT", True),
+                                candidate("ZZZZZZZZZ"), candidate("DOG")]
+            + [candidate(word) for word in eight_letter],
+        }
+        tried = []
+
+        def never_fits(words, seed):
+            tried.append(words)
+            return None
+
+        budget = [500]
+        with patch("src.creator.place", never_fits):
+            result = _try_select(
+                candidates, POLICY["topic_mix"],
+                POLICY["headline_answers"], random.Random(0), budget)
+        self.assertIsNone(result)
+        self.assertEqual(budget, [0])
+        self.assertEqual(len(tried), 500)
+        self.assertTrue(all("ZZZZZZZZZ" not in words for words in tried))
+
+    def test_short_name_concentration_does_not_lock_out_feasible(self):
+        # Ponytail review 2027-01-01: short names concentrate in the
+        # shortest combos; without dropping combos that break the
+        # name cap on their own, every capped combo has 3 names and
+        # no subset ever reaches the grid.
+        def candidate(answer, headline=False, kind="familiar"):
+            return {
+                "answer": answer,
+                "headline_findable": headline,
+                "kind": kind,
+                "source": {"url": f"https://example.com/{answer.lower()}"},
+            }
+
+        short_names = [
+            a + b + "Z"
+            for a, b in itertools.product(string.ascii_uppercase, repeat=2)
+        ][:12]
+        long_familiar = [
+            "AAAAAA" + letter for letter in string.ascii_uppercase[:6]
+        ]
+        candidates = {
+            "sports": [candidate("KERR", True, "name")]
+            + [candidate(word, kind="name") for word in short_names]
+            + [candidate(word) for word in long_familiar],
+            "entertainment": [candidate("TRAILER", True),
+                              candidate("ALBUM"), candidate("ACTOR")],
+            "current_affairs": [candidate("BUDGET", True),
+                                candidate("MERGER")],
+        }
+        budget = [10]
+        with patch("src.creator.place", return_value=([], [])):
+            result = _try_select(
+                candidates, POLICY["topic_mix"],
+                POLICY["headline_answers"], random.Random(0), budget)
+        self.assertIsNotNone(result)
+        chosen = result[2]
+        self.assertLessEqual(
+            sum(1 for c in chosen if c["kind"] == "name"), 2)
+
+    def test_window_advance_rescues_joint_name_concentration(self):
+        # Second ponytail review 2027-01-01: shortest sports and
+        # entertainment combos each carry 2 names (4 total, over the
+        # cap), so the first window can never reach the grid; longer
+        # familiar combos in the next window must get their turn.
+        def candidate(answer, headline=False, kind="familiar"):
+            return {
+                "answer": answer,
+                "headline_findable": headline,
+                "kind": kind,
+                "source": {"url": f"https://example.com/{answer.lower()}"},
+            }
+
+        def topic_pool(headline, name_suffix, familiar_prefix):
+            short_names = [
+                a + b + name_suffix
+                for a, b in itertools.product(
+                    string.ascii_uppercase, repeat=2)
+            ][:12]
+            long_familiar = [
+                familiar_prefix + letter
+                for letter in string.ascii_uppercase[:6]
+            ]
+            return [candidate(headline, True)] \
+                + [candidate(word, kind="name") for word in short_names] \
+                + [candidate(word) for word in long_familiar]
+
+        candidates = {
+            "sports": topic_pool("CAT", "Z", "AAAAAA"),
+            "entertainment": topic_pool("DOG", "Y", "BBBBBB"),
+            "current_affairs": [candidate("BUDGET", True),
+                                candidate("MERGER")],
+        }
+        budget = [10]
+        with patch("src.creator.place", return_value=([], [])):
+            result = _try_select(
+                candidates, POLICY["topic_mix"],
+                POLICY["headline_answers"], random.Random(0), budget)
+        self.assertIsNotNone(result)
+        chosen = result[2]
+        self.assertLessEqual(
+            sum(1 for c in chosen if c["kind"] == "name"), 2)
 
 
 class TestValidateCandidate(unittest.TestCase):
