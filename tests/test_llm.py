@@ -105,12 +105,33 @@ class TestLLMClient(unittest.TestCase):
             client = self.make_client(transport, tmp)
             self.assertEqual(client.generate_json("hi"), {"a": 1})
 
-    def test_generate_json_rejects_garbage(self):
+    def test_generate_json_retries_malformed_reply(self):
+        # One malformed JSON reply must not kill a run (rerun round 5,
+        # 2027-01-01): fresh call, same prompt, garbage never cached.
         with tempfile.TemporaryDirectory() as tmp:
-            transport = FakeTransport([ok_response("not json")])
+            transport = FakeTransport(
+                [ok_response('{"a": 1,}'), ok_response('{"a": 1}')])
+            client = self.make_client(transport, tmp)
+            self.assertEqual(client.generate_json("hi"), {"a": 1})
+            self.assertEqual(len(transport.calls), 2)
+
+    def test_generate_json_rejects_garbage_after_retries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            transport = FakeTransport([ok_response("not json")] * 3)
             client = self.make_client(transport, tmp)
             with self.assertRaises(LLMError):
                 client.generate_json("hi")
+            self.assertEqual(len(transport.calls), 3)
+
+    def test_generate_json_does_not_retry_other_errors(self):
+        # Only malformed JSON retries; a 400 must fail fast, not burn
+        # 3 JSON retries x 3 HTTP retries.
+        with tempfile.TemporaryDirectory() as tmp:
+            transport = FakeTransport([(400, {}, "bad request")])
+            client = self.make_client(transport, tmp)
+            with self.assertRaises(LLMError):
+                client.generate_json("hi")
+            self.assertEqual(len(transport.calls), 1)
 
     def test_pacing_waits_between_live_calls(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -147,9 +168,10 @@ class TestLLMClient(unittest.TestCase):
                 [ok_response('{"a": '), ok_response('{"a": 1}')]
             )
             client = self.make_client(transport, tmp)
-            with self.assertRaises(LLMError):
-                client.generate_json("hi")
+            # Garbage is retried live, never cached; the valid reply is.
             self.assertEqual(client.generate_json("hi"), {"a": 1})
+            self.assertEqual(client.generate_json("hi"), {"a": 1})
+            self.assertEqual(len(transport.calls), 2)
 
     def test_corrupt_cache_file_is_a_miss(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -292,7 +314,7 @@ class TestLLMClient(unittest.TestCase):
 
     def test_generate_json_rejects_nan(self):
         with tempfile.TemporaryDirectory() as tmp:
-            transport = FakeTransport([ok_response('{"a": NaN}')])
+            transport = FakeTransport([ok_response('{"a": NaN}')] * 3)
             client = self.make_client(transport, tmp)
             with self.assertRaises(LLMError):
                 client.generate_json("hi")
