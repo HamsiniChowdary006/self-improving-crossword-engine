@@ -28,6 +28,12 @@ class LLMError(RuntimeError):
     pass
 
 
+class InvalidJSONError(LLMError):
+    """The model replied, but not with parseable JSON. Worth a fresh call:
+    one malformed reply (rerun round 5, 2027-01-01) must not kill a run.
+    Other LLMErrors (quota, key, empty reply) are not retried here."""
+
+
 def redact(text, secret):
     """Error-body text safe to log: secret removed first, then truncated
     (truncating first can slice through the secret and leak its start)."""
@@ -146,7 +152,15 @@ class LLMClient:
 
     def generate_json(self, prompt, **kwargs):
         kwargs.pop("json_mode", None)
-        return self._parse_json(self.generate(prompt, json_mode=True, **kwargs))
+        for attempt in range(3):
+            try:
+                return self._parse_json(
+                    self.generate(prompt, json_mode=True, **kwargs))
+            except InvalidJSONError:
+                if attempt == 2:
+                    raise
+                # Malformed reply was never cached, so the retry is a
+                # fresh live call with the same prompt.
 
     @staticmethod
     def _parse_json(text):
@@ -163,7 +177,8 @@ class LLMClient:
                 ),
             )
         except ValueError as error:
-            raise LLMError(f"model did not return valid JSON: {error}") from error
+            raise InvalidJSONError(
+                f"model did not return valid JSON: {error}") from error
 
     # -- internals ------------------------------------------------------
 
