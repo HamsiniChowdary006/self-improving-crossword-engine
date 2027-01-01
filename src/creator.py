@@ -79,7 +79,7 @@ def create_puzzle(llm, policy, articles_by_topic, news_date, seed=0):
             known = {c["answer"] for c in candidates[topic]}
             extra = _generate_candidates(
                 llm, policy, topic, articles_by_topic.get(topic, []),
-                exclude=known,
+                exclude=known, fresh=True,
             )
             candidates[topic].extend(
                 c for c in extra if c["answer"] not in known
@@ -230,30 +230,42 @@ def _try_select(candidates, topic_mix, headline_answers, rng, budget):
     return None
 
 
-def _generate_candidates(llm, policy, topic, articles, exclude):
+def _generate_candidates(llm, policy, topic, articles, exclude,
+                         fresh=False):
     if not articles:
         raise CreatorError(f"no articles for topic {topic}")
     prompt = _candidate_prompt(policy, topic, articles, exclude)
-    reply = llm.generate_json(prompt, temperature=0.7)
-    raw = reply.get("candidates") if isinstance(reply, dict) else None
-    if not isinstance(raw, list):
-        raise CreatorError(f"model returned no candidate list for {topic}")
     # Grounding is checked against exactly what the model was shown:
     # the prompted articles and excerpt text, not the full bodies.
     by_id = {
         a["id"]: {**a, "body": a["body"][:BODY_EXCERPT_CHARS]}
         for a in articles[:ARTICLES_PER_TOPIC]
     }
-    valid, seen = [], set(exclude)
-    for item in raw[: CANDIDATES_PER_TOPIC * 3]:
-        candidate = _validate_candidate(item, topic, by_id)
-        if candidate is None or candidate["answer"] in seen:
-            continue
-        seen.add(candidate["answer"])
-        valid.append(candidate)
-        if len(valid) >= CANDIDATES_PER_TOPIC:
-            break
-    return valid
+    # A reply can be valid JSON yet yield zero usable candidates
+    # (live 2027-01-01: every sports candidate used the key "clup"
+    # instead of "clue"). Cached, that reply would repeat forever,
+    # and the more-candidates fallback replays the identical prompt
+    # when the pool is empty. So: fallback calls are always fresh,
+    # and an empty pool retries fresh up to 3 attempts total.
+    for attempt in range(3):
+        reply = llm.generate_json(
+            prompt, temperature=0.7,
+            use_cache=not (fresh or attempt > 0))
+        raw = reply.get("candidates") if isinstance(reply, dict) else None
+        if not isinstance(raw, list):
+            continue  # same trap as "clup": cached bad shape, retry fresh
+        valid, seen = [], set(exclude)
+        for item in raw[: CANDIDATES_PER_TOPIC * 3]:
+            candidate = _validate_candidate(item, topic, by_id)
+            if candidate is None or candidate["answer"] in seen:
+                continue
+            seen.add(candidate["answer"])
+            valid.append(candidate)
+            if len(valid) >= CANDIDATES_PER_TOPIC:
+                break
+        if valid:
+            return valid
+    return []
 
 
 def _validate_candidate(item, topic, articles_by_id):

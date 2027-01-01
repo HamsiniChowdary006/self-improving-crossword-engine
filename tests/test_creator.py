@@ -150,6 +150,107 @@ class TestCreatePuzzle(unittest.TestCase):
         self.assertIn("headline_count:sports:-1", meta["relaxations"])
         self.assertEqual(meta["headline_answers"]["sports"], 0)
 
+    def test_empty_pool_retries_fresh(self):
+        # Live failure 2027-01-01: model used key "clup" not "clue",
+        # so every candidate was rejected; cached, it repeated
+        # forever. Empty pool must retry with a fresh call.
+        class ClupFirstLLM(FakeLLM):
+            def __init__(self):
+                super().__init__()
+                self.kwargs_seen = []
+                self.sports_calls = 0
+
+            def generate_json(self, prompt, **kwargs):
+                self.kwargs_seen.append(kwargs)
+                reply = super().generate_json(prompt, **kwargs)
+                if "today's sports news" in prompt:
+                    self.sports_calls += 1
+                    if self.sports_calls == 1:
+                        for c in reply["candidates"]:
+                            c["clup"] = c.pop("clue")
+                return reply
+
+        llm = ClupFirstLLM()
+        puzzle, meta = create_puzzle(llm, POLICY, ARTICLES, DATE, seed=8)
+        self.assertEqual(len(puzzle["words"]), 8)
+        self.assertEqual(llm.sports_calls, 2)
+        fresh = [k for k in llm.kwargs_seen
+                 if k.get("use_cache") is False]
+        self.assertEqual(len(fresh), 1)
+
+    def test_missing_candidates_list_retries_fresh(self):
+        class NoListFirstLLM(FakeLLM):
+            def __init__(self):
+                super().__init__()
+                self.sports_calls = 0
+
+            def generate_json(self, prompt, **kwargs):
+                if "today's sports news" in prompt:
+                    self.sports_calls += 1
+                    if self.sports_calls == 1:
+                        self.calls.append(prompt)
+                        return {"words": []}
+                return super().generate_json(prompt, **kwargs)
+
+        llm = NoListFirstLLM()
+        puzzle, meta = create_puzzle(llm, POLICY, ARTICLES, DATE, seed=8)
+        self.assertEqual(len(puzzle["words"]), 8)
+        self.assertEqual(llm.sports_calls, 2)
+
+    def test_empty_pool_attempt_cap_is_three(self):
+        class AlwaysClupLLM(FakeLLM):
+            def __init__(self):
+                super().__init__()
+                self.sports_calls = 0
+
+            def generate_json(self, prompt, **kwargs):
+                reply = super().generate_json(prompt, **kwargs)
+                if "today's sports news" in prompt:
+                    self.sports_calls += 1
+                    for c in reply["candidates"]:
+                        c["clup"] = c.pop("clue")
+                return reply
+
+        llm = AlwaysClupLLM()
+        with self.assertRaises(CreatorError):
+            create_puzzle(llm, POLICY, ARTICLES, DATE, seed=8)
+        # 3 initial attempts + 3 fallback attempts, never more:
+        # the quota bound on empty pools.
+        self.assertEqual(llm.sports_calls, 6)
+
+    def test_more_candidates_fallback_is_fresh(self):
+        # Fallback exists to get new answers; a cached replay of the
+        # same prompt (empty exclude) can never provide them.
+        class RecordingLLM(FakeLLM):
+            def __init__(self, extra=None):
+                super().__init__(extra)
+                self.kwargs_seen = []
+
+            def generate_json(self, prompt, **kwargs):
+                self.kwargs_seen.append((prompt, kwargs))
+                reply = super().generate_json(prompt, **kwargs)
+                if "Do not repeat" not in prompt:
+                    reply["candidates"] = reply["candidates"][:-1]
+                return reply
+
+        extra = {
+            topic: [{
+                "answer": CANDIDATES[topic][-1][0],
+                "clue": f"A clue about the {topic} story",
+                "article_id": f"{topic}/{CANDIDATES[topic][-1][0].lower()}",
+                "headline_findable": CANDIDATES[topic][-1][1],
+                "kind": "familiar",
+            }]
+            for topic in CANDIDATES
+        }
+        llm = RecordingLLM(extra=extra)
+        create_puzzle(llm, POLICY, ARTICLES, DATE, seed=8)
+        fallback = [k for p, k in llm.kwargs_seen
+                    if "Do not repeat" in p]
+        self.assertEqual(len(fallback), 3)
+        self.assertTrue(all(k.get("use_cache") is False
+                            for k in fallback))
+
     def test_nothing_fits_raises(self):
         class JunkLLM:
             def generate_json(self, prompt, **kwargs):
