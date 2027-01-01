@@ -47,8 +47,20 @@ class TestImprove(unittest.TestCase):
         self.assertEqual(new_policy["version"], 2)
         self.assertIn("sports_fan solved 2/8", report["lesson"])
 
-    def test_too_easy_lowers_headline_count(self):
+    def test_too_easy_hardens_clues_first(self):
+        # Headline count is still 1, but clue style must move first: the
+        # persona reads its own topic as excerpts, so headline cuts barely
+        # bite (first 5-round run rolled back to the starting policy).
         new_policy, report = improve(POLICY, plays(5, 8, 5))
+        self.assertEqual(new_policy["clue_style"]["entertainment"], "hard")
+        self.assertEqual(new_policy["headline_answers"]["entertainment"], 1)
+        self.assertEqual(report["changes"],
+                         ["clue_style.entertainment -> hard"])
+
+    def test_too_easy_lowers_headline_when_clues_already_hard(self):
+        policy = copy.deepcopy(POLICY)
+        policy["clue_style"]["entertainment"] = "hard"
+        new_policy, report = improve(policy, plays(5, 8, 5))
         self.assertEqual(new_policy["headline_answers"]["entertainment"], 0)
         self.assertEqual(report["changes"],
                          ["headline_answers.entertainment -1"])
