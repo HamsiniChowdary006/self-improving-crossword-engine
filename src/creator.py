@@ -22,10 +22,14 @@ CANDIDATES_PER_TOPIC = 12
 ARTICLES_PER_TOPIC = 12
 BODY_EXCERPT_CHARS = 800
 # Grid-try budget per fallback stage, reserved so a hard initial pool
-# cannot starve the relaxations that would save the puzzle.
-STAGE_BUDGETS = {"initial": 16, "more_candidates": 12,
-                 "headline": 6, "topic_mix": 6}
-MAX_DRAWS = 500     # subset sampling cap per stage
+# cannot starve the relaxations that would save the puzzle. Sized from
+# the 2027-01-01 live smoke test: the first real pool exhausted the old
+# 16/12/6/6 budgets without a fit, and a creator failure repeats
+# identically on resume (cached replies, same seed), so the margin is
+# CPU-only insurance at roughly a second per failed try.
+STAGE_BUDGETS = {"initial": 32, "more_candidates": 24,
+                 "headline": 12, "topic_mix": 12}
+MAX_DRAWS = 500     # subset sampling cap per window
 MAX_PER_SOURCE = 2  # chosen words sharing one source article
 MAX_NAMES = 2
 
@@ -161,7 +165,18 @@ def create_puzzle(llm, policy, articles_by_topic, news_date, seed=0):
 
 def _try_select(candidates, topic_mix, headline_answers, rng, budget):
     """Sample subsets matching mix+headline counts; first that fits wins.
-    Grid tries come from the shared budget across all fallback stages."""
+    Grid tries come from the shared budget across all fallback stages.
+
+    Per-topic combos are sampled from the 60 shortest first: on the
+    first live pool (2027-01-01 smoke test) random combos fit the
+    grid 8/40 tries, shortest-combo sampling fit 27/40, because long
+    answers leave no room for crossings in a 9x9 grid. Combos that
+    break the name/source caps on their own are dropped before the
+    cap (short names concentrate in the shortest combos), and if a
+    window's draws never reach the grid, sampling moves to the next
+    60 combos so longer combos get their turn. Windows advance in
+    lockstep across topics, so a feasible subset mixing one topic's
+    short combos with another's long combos can still be missed."""
     per_topic_combos = []
     for topic in TOPICS:
         pool = candidates[topic]
@@ -169,31 +184,49 @@ def _try_select(candidates, topic_mix, headline_answers, rng, budget):
             combo for combo in itertools.combinations(pool, topic_mix[topic])
             if sum(1 for c in combo if c["headline_findable"])
             == headline_answers[topic]
+            and sum(1 for c in combo if c["kind"] == "name") <= MAX_NAMES
+            and all(
+                [c["source"]["url"] for c in combo].count(url)
+                <= MAX_PER_SOURCE
+                for url in {c["source"]["url"] for c in combo}
+            )
         ]
         if not combos:
             return None
-        rng.shuffle(combos)
-        per_topic_combos.append(combos[:60])
-    draws = 0
-    while budget[0] > 0 and draws < MAX_DRAWS:
-        draws += 1
-        chosen = [c for combos in per_topic_combos
-                  for c in rng.choice(combos)]
-        if len({c["answer"] for c in chosen}) != 8:
-            continue
-        if sum(1 for c in chosen if c["kind"] == "name") > MAX_NAMES:
-            continue
-        sources = [c["source"]["url"] for c in chosen]
-        if any(sources.count(url) > MAX_PER_SOURCE for url in set(sources)):
-            continue
-        budget[0] -= 1
-        placed = place(
-            [c["answer"] for c in chosen],
-            seed=rng.randrange(1_000_000),
-        )
-        if placed is not None:
-            grid, placements = placed
-            return grid, placements, chosen
+        combos.sort(key=lambda combo: (
+            sum(len(c["answer"]) for c in combo),
+            tuple(c["answer"] for c in combo),
+        ))
+        per_topic_combos.append(combos)
+    windows = max(len(combos) for combos in per_topic_combos)
+    for offset in range(0, windows, 60):
+        if budget[0] <= 0:
+            break
+        capped = []
+        for combos in per_topic_combos:
+            window = combos[offset:offset + 60] or combos[:60]
+            rng.shuffle(window)
+            capped.append(window)
+        draws = 0
+        while budget[0] > 0 and draws < MAX_DRAWS:
+            draws += 1
+            chosen = [c for combos in capped for c in rng.choice(combos)]
+            if len({c["answer"] for c in chosen}) != 8:
+                continue
+            if sum(1 for c in chosen if c["kind"] == "name") > MAX_NAMES:
+                continue
+            sources = [c["source"]["url"] for c in chosen]
+            if any(sources.count(url) > MAX_PER_SOURCE
+                   for url in set(sources)):
+                continue
+            budget[0] -= 1
+            placed = place(
+                [c["answer"] for c in chosen],
+                seed=rng.randrange(1_000_000),
+            )
+            if placed is not None:
+                grid, placements = placed
+                return grid, placements, chosen
     return None
 
 
