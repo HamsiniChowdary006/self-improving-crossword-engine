@@ -13,7 +13,7 @@ Isolation rules, enforced by construction:
 - personas never change: same prompt shape and temperature every round
 
 Known player-vs-human difference, stated plainly: "reads full articles"
-is the first 12 own-topic articles as 1000-character excerpts (the
+is the first 12 own-topic articles as 3000-character excerpts (the
 creator grounds answers inside the first 800, so gameplay is fair, but
 it is excerpts, not full text). A model-call failure propagates and
 loses the play; the caller (run.py) must checkpoint per persona.
@@ -22,7 +22,7 @@ import re
 
 TOPICS = ("sports", "entertainment", "current_affairs")
 FULL_ARTICLES = 12
-FULL_EXCERPT_CHARS = 1000
+FULL_EXCERPT_CHARS = 3000
 TEMPERATURE = 0.5  # frozen; gives evaluation replays real variance
 MAX_FORMAT_RETRIES = 2  # per persona; quota math assumes bounded retries
 
