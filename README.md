@@ -107,6 +107,16 @@ Tests (fake model/news, no network, no quota):
 python3 -m unittest discover -s tests
 ```
 
+## Play a puzzle
+
+```bash
+python3 -m src.viewer output-v2/final-1.json output-v2/final-2.json output-v2/final-3.json
+```
+
+Writes `viewer.html` — one standalone page, no server: playable grid,
+check/reveal, and how each persona did. Answers sit in the page source;
+it is a viewer for finished puzzles, not a cheat-proof game.
+
 ## Honest limitations
 
 - **Persona reading is excerpted, not literally full articles.** To fit the
