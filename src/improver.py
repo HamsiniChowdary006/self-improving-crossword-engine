@@ -180,20 +180,28 @@ def _headline_other(policy, topic, delta, plays, moved):
 
 
 def _missed(puzzle, plays):
-    """Lesson fragment naming missed words per persona, from real play."""
+    """Lesson fragment naming missed words and their clues per persona,
+    from real play, so the creator sees which clue style failed."""
     if not puzzle or not puzzle.get("words"):
         return ""
     words = {w["id"]: w for w in puzzle["words"]}
     parts = []
     for play in plays:
         hit = {a["word"] for a in play.get("attempts", [])
-               if a.get("guess", "").upper()
+               if "".join(c for c in a.get("guess", "").upper()
+                          if c.isalpha())
                == words.get(a.get("word"), {}).get("answer")}
-        missed = [f"{w['answer']}({w['topic']})"
-                  for wid, w in words.items() if wid not in hit]
+        missed = []
+        for wid, w in words.items():
+            if wid in hit:
+                continue
+            clue = w.get("clue")
+            clue = clue.strip()[:80] if isinstance(clue, str) else ""
+            missed.append(f"{w['answer']}({w['topic']}, clue: {clue!r})"
+                          if clue else f"{w['answer']}({w['topic']})")
         if missed:
             parts.append(f"{play['persona']} missed "
-                         + ", ".join(missed[:4]))
+                         + ", ".join(missed[:3]))
     return (" " + "; ".join(parts) + ".") if parts else ""
 
 
