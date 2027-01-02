@@ -58,7 +58,7 @@ def run_rounds(llm, news, personas, initial_policy, dates, out_dir, seed=0):
             policy, puzzle["plays"],
             best_policy=state["best_policy"],
             best_score=state["best_score"],
-            tried_settings=state["tried_settings"],
+            tried_settings=state["tried_settings"], puzzle=puzzle,
         )
         log_entry = {
             "round": index + 1,
