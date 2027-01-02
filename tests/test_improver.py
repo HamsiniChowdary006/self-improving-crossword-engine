@@ -190,13 +190,15 @@ class TestImprove(unittest.TestCase):
     def test_lesson_names_missed_words(self):
         puzzle = {"words": [
             {"id": "1A", "answer": "ARSENAL", "topic": "sports"},
-            {"id": "2D", "answer": "TRAILER", "topic": "entertainment"}]}
+            {"id": "2D", "answer": "TRAILER", "topic": "entertainment",
+             "clue": "Preview shown before the film"}]}
         play_set = plays(5, 5, 5)
         for play in play_set:
             play["attempts"] = [{"word": "1A", "guess": "ARSENAL"},
                                 {"word": "2D", "guess": "WRONG"}]
         _, report = improve(POLICY, play_set, puzzle=puzzle)
-        self.assertIn("missed TRAILER(entertainment)", report["lesson"])
+        self.assertIn("missed TRAILER(entertainment, clue: 'Preview shown "
+                      "before the film')", report["lesson"])
         self.assertNotIn("ARSENAL", report["lesson"])
 
     def test_bounds_hold_over_many_rounds(self):
@@ -297,3 +299,17 @@ class TestReviewFixes(unittest.TestCase):
         p["clue_style"]["sports"] = "hard"
         new, report = improve(p, plays(8, 4, 6))
         self.assertTrue(report["changes"][0] == "headline_answers.entertainment -1")
+
+
+class TestLessonCaps(unittest.TestCase):
+    def test_caps_and_guess_normalization(self):
+        puzzle = {"words": [
+            {"id": f"{i}A", "answer": ["ZERO","ONE","TWO","THREE","FOUR","FIVE","SIX","SEVEN"][i], "topic": "sports",
+             "clue": "c" * 200} for i in range(8)]}
+        play_set = plays(5, 5, 5)
+        for play in play_set:
+            play["attempts"] = [{"word": "0A", "guess": " zero "}]
+        _, report = improve(POLICY, play_set, puzzle=puzzle)
+        self.assertNotIn("ZERO", report["lesson"])
+        self.assertEqual(report["lesson"].count("clue:"), 9)
+        self.assertNotIn("c" * 81, report["lesson"])
