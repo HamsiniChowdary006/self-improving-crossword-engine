@@ -30,7 +30,7 @@ def score(plays):
 
 
 def improve(policy, plays, best_policy=None, best_score=None,
-            tried_settings=None):
+            tried_settings=None, puzzle=None):
     """Returns (new_policy, report).
 
     report: {score, changes, lesson, rolled_back}
@@ -38,7 +38,8 @@ def improve(policy, plays, best_policy=None, best_score=None,
     before this one) — not the policy improvement returned after it.
     tried_settings is an iterable of settings dicts already played;
     a mix shift back to tried settings is refused, so the creator does
-    not spend rounds undoing its own previous change.
+    not spend rounds undoing its own previous change. puzzle, when given,
+    lets the lesson name the words each persona missed.
     """
     _validate_plays(plays)
     current_score = score(plays)
@@ -52,6 +53,7 @@ def improve(policy, plays, best_policy=None, best_score=None,
             f"best ({best_score}); rolled back to policy "
             f"v{best_policy['version']} settings."
         )
+        lesson += _missed(puzzle, plays)
         new_policy["lessons"] = _with_lesson(policy, lesson)
         return new_policy, {
             "score": current_score,
@@ -64,7 +66,8 @@ def improve(policy, plays, best_policy=None, best_score=None,
     new_policy["version"] = policy["version"] + 1
     changes = []
     changed_topics = set()
-    tried = {_settings_key(t) for t in (tried_settings or [])}
+    moved = set()
+    tried = {_settings_key(t) for t in (tried_settings or [])} | {_settings_key(policy)}
     # Largest deviation first, so the 2-change budget goes where it hurts.
     ranked = sorted(
         plays,
@@ -76,9 +79,9 @@ def improve(policy, plays, best_policy=None, best_score=None,
         solved = play["words_solved"]
         topic = PERSONA_TOPIC[play["persona"]]
         if solved < 5:
-            change = _make_easier(new_policy, topic, plays, tried)
+            change = _make_easier(new_policy, topic, plays, tried, moved)
         elif solved > 6:
-            change = _make_harder(new_policy, topic, plays, tried)
+            change = _make_harder(new_policy, topic, plays, tried, moved)
         else:
             continue
         if change:
@@ -102,6 +105,7 @@ def improve(policy, plays, best_policy=None, best_score=None,
             f"{out}, but no lever could be moved this round; "
             "policy unchanged."
         )
+    lesson += _missed(puzzle, plays)
     new_policy["lessons"] = _with_lesson(policy, lesson)
     return new_policy, {
         "score": current_score,
@@ -111,35 +115,86 @@ def improve(policy, plays, best_policy=None, best_score=None,
     }
 
 
-def _make_easier(policy, topic, plays, tried):
-    """One step easier for this persona: headline first (their lever),
-    then clue style, then topic mix."""
-    if policy["headline_answers"][topic] < policy["topic_mix"][topic]:
-        policy["headline_answers"][topic] += 1
-        return f"headline_answers.{topic} +1"
+def _make_easier(policy, topic, plays, tried, moved):
+    """One step easier for this persona. The persona reads its own
+    topic's articles and only headlines elsewhere, so the headline lever
+    that helps it is headline answers in the OTHER topics; adding
+    headline answers in its own topic mostly helps the other personas.
+    Order: own clues simpler, mix toward own topic, other-topic
+    headlines up. Mix precedes headlines because maxed other-topic
+    headlines would leave no donor whose headline count survives a
+    mix shift, making the mix lever unreachable.
+    """
     step = CLUE_STEPS.index(policy["clue_style"][topic])
     if step > 0:
         policy["clue_style"][topic] = CLUE_STEPS[step - 1]
+        moved.add(f"clue_style.{topic}")
         return f"clue_style.{topic} -> {CLUE_STEPS[step - 1]}"
-    return _shift_mix(policy, plays, tried, toward=topic)
+    if "topic_mix" not in moved:
+        change = _shift_mix(policy, plays, tried, toward=topic)
+        if change:
+            moved.add("topic_mix")
+            return change
+    return _headline_other(policy, topic, +1, plays, moved)
 
 
-def _make_harder(policy, topic, plays, tried):
-    """One step harder for this persona: clue style first, then headline
-    count, then topic mix. Clue style leads because the persona reads its
-    own topic's articles (headlines only for the rest), so removing a
-    headline-findable answer barely bites (first 5-round run, 26-30 Dec
-    2026: headline cuts left
-    scores at 7-8/8 and the policy rolled back to its start); a harder
-    clue is the lever that actually slows a strong reader down."""
+def _make_harder(policy, topic, plays, tried, moved):
+    """One step harder, mirror of _make_easier: own clues harder, mix
+    away from its topic, then headline answers in the other topics down
+    (that is what this persona actually reads there)."""
     step = CLUE_STEPS.index(policy["clue_style"][topic])
     if step < len(CLUE_STEPS) - 1:
         policy["clue_style"][topic] = CLUE_STEPS[step + 1]
+        moved.add(f"clue_style.{topic}")
         return f"clue_style.{topic} -> {CLUE_STEPS[step + 1]}"
-    if policy["headline_answers"][topic] > 0:
-        policy["headline_answers"][topic] -= 1
-        return f"headline_answers.{topic} -1"
-    return _shift_mix(policy, plays, tried, away_from=topic)
+    if "topic_mix" not in moved:
+        change = _shift_mix(policy, plays, tried, away_from=topic)
+        if change:
+            moved.add("topic_mix")
+            return change
+    return _headline_other(policy, topic, -1, plays, moved)
+
+
+def _headline_other(policy, topic, delta, plays, moved):
+    """Move one other topic's headline count by delta. The third persona
+    (neither topic nor the changed one) feels it too: when easing, pick
+    the change whose third persona also needs help; when hardening, the
+    one whose third persona can best afford it."""
+    solved = {PERSONA_TOPIC[p["persona"]]: p["words_solved"] for p in plays}
+    candidates = []
+    for other in policy["topic_mix"]:
+        if other == topic or f"headline_answers.{other}" in moved:
+            continue
+        value = policy["headline_answers"][other] + delta
+        if 0 <= value <= policy["topic_mix"][other]:
+            third = next(t for t in policy["topic_mix"]
+                         if t not in (topic, other))
+            candidates.append((solved[third], other))
+    if not candidates:
+        return None
+    pick = min(candidates) if delta > 0 else max(candidates)
+    other = pick[1]
+    policy["headline_answers"][other] += delta
+    moved.add(f"headline_answers.{other}")
+    return f"headline_answers.{other} {'+1' if delta > 0 else '-1'}"
+
+
+def _missed(puzzle, plays):
+    """Lesson fragment naming missed words per persona, from real play."""
+    if not puzzle or not puzzle.get("words"):
+        return ""
+    words = {w["id"]: w for w in puzzle["words"]}
+    parts = []
+    for play in plays:
+        hit = {a["word"] for a in play.get("attempts", [])
+               if a.get("guess", "").upper()
+               == words.get(a.get("word"), {}).get("answer")}
+        missed = [f"{w['answer']}({w['topic']})"
+                  for wid, w in words.items() if wid not in hit]
+        if missed:
+            parts.append(f"{play['persona']} missed "
+                         + ", ".join(missed[:4]))
+    return (" " + "; ".join(parts) + ".") if parts else ""
 
 
 def _shift_mix(policy, plays, tried, toward=None, away_from=None):
@@ -164,7 +219,8 @@ def _shift_mix(policy, plays, tried, toward=None, away_from=None):
             return None
         return f"topic_mix.{toward} +1, topic_mix.{donor} -1"
     receivers = [t for t in mix if t != away_from and mix[t] < 4]
-    if mix[away_from] <= 2 or not receivers:
+    if mix[away_from] <= 2 or not receivers \
+            or policy["headline_answers"][away_from] > mix[away_from] - 1:
         return None
     receiver = min(receivers, key=lambda t: (solved[t], mix[t]))
     mix[away_from] -= 1

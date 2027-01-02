@@ -40,10 +40,34 @@ class TestScore(unittest.TestCase):
 
 
 class TestImprove(unittest.TestCase):
-    def test_too_hard_raises_headline_count(self):
+    def test_too_hard_eases_own_clues_first(self):
+        # Sports fan reads sports articles, headlines elsewhere: easing
+        # its own clues is the lever that reaches it; own-topic headline
+        # answers would mostly help the other personas.
         new_policy, report = improve(POLICY, plays(2, 5, 6))
-        self.assertEqual(new_policy["headline_answers"]["sports"], 2)
-        self.assertEqual(report["changes"], ["headline_answers.sports +1"])
+        self.assertEqual(new_policy["clue_style"]["sports"], "easy")
+        self.assertEqual(new_policy["headline_answers"]["sports"], 1)
+        self.assertEqual(report["changes"], ["clue_style.sports -> easy"])
+
+    def test_too_hard_then_shifts_mix_toward_own_topic(self):
+        policy = copy.deepcopy(POLICY)
+        policy["clue_style"]["sports"] = "easy"
+        new_policy, report = improve(policy, plays(2, 5, 6))
+        self.assertEqual(new_policy["topic_mix"]["sports"], 4)
+        self.assertIn("topic_mix.sports +1", report["changes"][0])
+
+    def test_too_hard_then_raises_other_topic_headlines(self):
+        policy = copy.deepcopy(POLICY)
+        policy["clue_style"]["sports"] = "easy"
+        policy["topic_mix"] = {"sports": 4, "entertainment": 2,
+                               "current_affairs": 2}
+        new_policy, report = improve(policy, plays(2, 5, 6))
+        # Mix maxed; other topics: entertainment (third current_affairs
+        # 6) vs current_affairs (third entertainment 5) -> help the third
+        # persona who needs it more: current_affairs headlines up.
+        self.assertEqual(report["changes"],
+                         ["headline_answers.current_affairs +1"])
+        self.assertEqual(new_policy["headline_answers"]["sports"], 1)
         self.assertEqual(new_policy["version"], 2)
         self.assertIn("sports_fan solved 2/8", report["lesson"])
 
@@ -60,10 +84,16 @@ class TestImprove(unittest.TestCase):
     def test_too_easy_lowers_headline_when_clues_already_hard(self):
         policy = copy.deepcopy(POLICY)
         policy["clue_style"]["entertainment"] = "hard"
+        policy["topic_mix"] = {"sports": 3, "entertainment": 2,
+                               "current_affairs": 3}
         new_policy, report = improve(policy, plays(5, 8, 5))
-        self.assertEqual(new_policy["headline_answers"]["entertainment"], 0)
-        self.assertEqual(report["changes"],
-                         ["headline_answers.entertainment -1"])
+        # Entertainment fan reads headlines in sports/current_affairs;
+        # cut there, not in its own topic. Third personas both solved 5,
+        # tie broken by topic name order in candidates.
+        self.assertEqual(new_policy["headline_answers"]["entertainment"], 1)
+        self.assertEqual(len(report["changes"]), 1)
+        self.assertTrue(report["changes"][0].startswith("headline_answers."))
+        self.assertNotIn("entertainment", report["changes"][0])
 
     def test_at_most_two_changes(self):
         _, report = improve(POLICY, plays(1, 1, 8))
@@ -118,7 +148,8 @@ class TestImprove(unittest.TestCase):
         policy = copy.deepcopy(POLICY)
         policy["topic_mix"] = {"sports": 4, "entertainment": 2,
                                "current_affairs": 2}
-        policy["headline_answers"]["sports"] = 4
+        policy["headline_answers"] = {"sports": 4, "entertainment": 2,
+                                      "current_affairs": 2}
         policy["clue_style"]["sports"] = "easy"
         _, report = improve(policy, plays(1, 5, 5))
         self.assertEqual(report["changes"], [])
@@ -155,6 +186,18 @@ class TestImprove(unittest.TestCase):
             improve(POLICY, [])
         with self.assertRaises(ValueError):
             improve(POLICY, plays(9, 5, 5))
+
+    def test_lesson_names_missed_words(self):
+        puzzle = {"words": [
+            {"id": "1A", "answer": "ARSENAL", "topic": "sports"},
+            {"id": "2D", "answer": "TRAILER", "topic": "entertainment"}]}
+        play_set = plays(5, 5, 5)
+        for play in play_set:
+            play["attempts"] = [{"word": "1A", "guess": "ARSENAL"},
+                                {"word": "2D", "guess": "WRONG"}]
+        _, report = improve(POLICY, play_set, puzzle=puzzle)
+        self.assertIn("missed TRAILER(entertainment)", report["lesson"])
+        self.assertNotIn("ARSENAL", report["lesson"])
 
     def test_bounds_hold_over_many_rounds(self):
         import random
@@ -218,3 +261,39 @@ class TestLogger(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestReviewFixes(unittest.TestCase):
+    def test_mix_away_refused_when_headline_would_exceed_mix(self):
+        p = copy.deepcopy(POLICY)
+        p["headline_answers"]["sports"] = 3
+        p["clue_style"]["sports"] = "hard"
+        new, report = improve(p, plays(8, 5, 5))
+        self.assertTrue(new["topic_mix"]["sports"] == 3)
+        self.assertTrue(new["headline_answers"]["sports"] <= new["topic_mix"]["sports"])
+
+
+    def test_two_mix_shifts_do_not_cancel_in_one_round(self):
+        p = copy.deepcopy(POLICY)
+        p["clue_style"] = {t: "easy" for t in p["clue_style"]}
+        new, report = improve(p, plays(1, 2, 6))
+        self.assertTrue(new["topic_mix"] != p["topic_mix"] or report["changes"] == [])
+        self.assertTrue(len(report["changes"]) == len(set(report["changes"])))
+
+
+    def test_same_headline_setting_moves_at_most_one_step(self):
+        p = copy.deepcopy(POLICY)
+        p["topic_mix"] = {"sports": 4, "entertainment": 2, "current_affairs": 2}
+        p["headline_answers"] = {"sports": 4, "entertainment": 2,
+                                 "current_affairs": 0}
+        p["clue_style"] = {t: "easy" for t in p["clue_style"]}
+        new, report = improve(p, plays(1, 2, 6))
+        self.assertTrue(new["headline_answers"]["current_affairs"] <= 1)
+
+
+    def test_hardening_collateral_pick_exact(self):
+        p = copy.deepcopy(POLICY)
+        p["topic_mix"] = {"sports": 2, "entertainment": 3, "current_affairs": 3}
+        p["clue_style"]["sports"] = "hard"
+        new, report = improve(p, plays(8, 4, 6))
+        self.assertTrue(report["changes"][0] == "headline_answers.entertainment -1")
