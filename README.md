@@ -119,9 +119,9 @@ it is a viewer for finished puzzles, not a cheat-proof game.
 
 ## Honest limitations
 
-- **Persona reading is excerpted, not literally full articles.** To fit the
-  free-tier budget, a persona gets the first 12 own-topic articles as
-  1000-character excerpts plus headlines for other topics. The creator
+- **Persona reading is excerpted, not literally full articles.** To keep
+  per-call size and latency bounded on the free tier, a persona gets the first 12 own-topic articles as
+  3000-character excerpts plus headlines for other topics. The creator
   grounds answers inside the first 800 characters, so gameplay stays fair,
   but a real fan reads more.
 - **Budget is ₹0.** Gemini Flash-Lite free tier (~500 calls/day) shapes the

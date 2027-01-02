@@ -3,6 +3,7 @@
 Run: python3 -m unittest discover -s tests
 """
 import pathlib
+import copy
 import re
 import sys
 import unittest
@@ -112,6 +113,15 @@ class TestPlayPuzzle(unittest.TestCase):
         self.assertIn("entertainment headlines", prompt)
         self.assertIn("Body text about sports", prompt)
         self.assertNotIn("Body text about entertainment", prompt)
+
+    def test_excerpt_cut_at_3000_chars(self):
+        articles = copy.deepcopy(ARTICLES)
+        articles["sports"][0]["body"] = "x" * 3000 + "PASTCUTMARKER"
+        llm = FakeLLM(make_puzzle(), mode="wrong")
+        play_puzzle(llm, make_puzzle(), articles,
+                    {"sports_fan": PERSONAS["sports_fan"]})
+        self.assertNotIn("PASTCUTMARKER", llm.prompts[0])
+        self.assertIn("x" * 3000, llm.prompts[0])
 
     def test_crossing_letters_revealed_after_solve(self):
         puzzle = make_puzzle()
